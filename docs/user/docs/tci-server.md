@@ -39,6 +39,7 @@ TCI was created by Expert Electronics for ExpertSDR3 and is now widely supported
 | **Include TX (Line Out)** | Includes TX monitor audio present in the radio speaker mix in the separate Line Out recording stream. PC Audio is optional. Off by default. |
 | **Line Out with PC Audio off** | Explicitly allows Line Out to keep the radio audio stream open when PC Audio is off. Off by default; this mutes the radio speaker, headphone and line-out outputs while a TCI client records. |
 | **TX audio through TX DSP (voice clients)** | Runs audio a TCI client transmits through the same client TX chain as the microphone (see [TX voice DSP](#tx-voice-dsp)). Off by default. Digital modes and CW bypass it even when it is on. |
+| **RX audio through RX DSP (processed)** | Sends each slice's audio to TCI clients after the client noise reduction and RX chain instead of raw (see [Processed RX audio](#processed-rx-audio)). Off by default. Raw takes over whenever processed audio is not available. |
 | **Allow TCI clients to change HL2 hardware** | Shown while a Hermes-Lite 2 is connected. Lets a client that enabled the [AetherSDR extension set](#aethersdr-extension-set) change the HL2 filter board setting. Off by default; clients can read the setting either way. |
 | **Port:** | TCP port the server listens on. Default **50001**. |
 | **Enabled / Disabled** | Starts or stops the server. |
@@ -254,6 +255,16 @@ TCI transmit audio normally goes to the radio as the client sent it, which is wh
 - Left and right are folded to mono before the chain.
 - DAX transmit audio never passes through it.
 - It changes only the audio. When and how the radio keys does not change.
+
+### Processed RX audio
+
+TCI clients normally receive each slice's audio raw, as the radio delivers it. Decoders such as WSJT-X, JTDX and fldigi need exactly that. With **RX audio through RX DSP (processed)** in the TCI Server applet, a slice's audio first passes two parts of AetherSDR's own RX DSP, and only these: the client noise reduction that is switched on (NR2, RNNoise, NR4, ...) and the client RX chain (EQ, gate, compressor, tube, enhancer), each with its current settings. What the speaker path applies after the chain, the RX boost and the output trim, does not apply, and neither do the volume or the speaker mix. A remote-operation client then hears the cleaned-up audio ([#6864](https://github.com/aethersdr/AetherSDR/issues/6864)).
+
+- Off by default. Off, nothing changes. The setting is stored as `Tci.RxAudioSource` (`raw` or `processed`).
+- Each slice is processed on its own, from that slice's audio. TCI clients never receive the speaker mix, and other slices are never mixed in.
+- PC audio does not have to be on.
+- Raw audio takes over again within half a second whenever processed audio is not available: during TX, while a noise reduction is still starting, or when the slice delivers another sample rate than 24 kHz. It switches back when processed audio returns.
+- Receivers fed by DAX (FlexRadio) always stay raw. Line Out is not affected.
 
 ### TX overflow handling
 
