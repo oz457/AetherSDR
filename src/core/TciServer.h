@@ -12,6 +12,7 @@
 #include "TciRoutingState.h"
 #include "TciTrxMap.h"
 #include "TciIqDecimator.h"
+#include "TciRxSourceSelector.h"
 #include "IcomTciUnkeySettle.h"
 #include "PcmFrame.h"
 #include "TxCoordinator.h"
@@ -36,6 +37,7 @@
 #include <array>
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 
@@ -142,6 +144,12 @@ public:
     // the TciExtensions settings object.
     void setHl2HardwareChangesAllowed(bool allowed);
     bool hl2HardwareChangesAllowed() const { return m_hl2HardwareChangesAllowed; }
+    // RX audio source for slice receivers (#6864): raw (default) or processed
+    // through the AetherRX DSP (client NR + RX chain), one tap per slice.
+    // Processed falls back to raw whenever it is not flowing. DAX-fed
+    // receivers and Line Out are unaffected. Persists as Tci.RxAudioSource.
+    void setRxAudioProcessed(bool on);
+    bool rxAudioProcessed() const { return m_rxAudioProcessed; }
     // The application owns PC Audio preferences; refresh after its toggle.
     void updateLineOutCapture();
     // Thread-safe owning ingress, safe even if a source callback overlaps
@@ -217,6 +225,7 @@ signals:
     void lineOutPcAudioOffConsentChanged(bool enabled);
     void txVoiceDspChanged(bool on);
     void hl2HardwareChangesAllowedChanged(bool allowed);
+    void rxAudioProcessedChanged(bool on);
     void clientCountChanged(int count);
     void rxBindingsChanged();
     // Fired whenever the client list or any client's subscriptions change
@@ -252,6 +261,7 @@ private slots:
     // re-arms m_hwSensorsTimer for the earliest next one. Parked (stopped)
     // while the radio is disconnected; the reconnect re-arms it.
     void serviceHwSensors();
+    void onProcessedSliceAudio(int sliceId, const QByteArray& pcm24kStereoFloat);
 
 private:
     struct ClientState;
@@ -548,6 +558,13 @@ private:
     bool m_lineOutPcAudioOffConsent{false};
     bool m_txVoiceDsp{false};
     bool m_hl2HardwareChangesAllowed{false};
+    bool m_rxAudioProcessed{false};
+    TciRxSourceSelector m_rxSource;
+    std::function<qint64()> m_rxSourceClock{[] { return TxCoordinator::monotonicMs(); }};
+    struct ProcessedSliceRx { PcmProducer producer; };
+    std::map<int, std::unique_ptr<ProcessedSliceRx>> m_processedRx;
+    bool sliceAudioWanted(int sliceId) const;
+    void releaseProcessedRx(int sliceId, bool releaseRoutes);
     bool m_lineOutCaptureWanted{false};
     TciClient* clientById(quint64 id) const;
     void resetClientRx(ClientState& client);

@@ -65,6 +65,7 @@ private:
     // Shown while the radio offers the HL2 hardware group of the extension set.
     QCheckBox* m_allowHl2HardwareChanges{nullptr};
     void updateHl2HardwareRow();
+    QCheckBox* m_rxProcessed{nullptr};
     ControlAvailabilityRegistry* m_lineOutAvailability{nullptr};
     ControlAvailabilityRegistry* m_lineOutPcAudioOffAvailability{nullptr};
     QLineEdit*   m_tciPort{nullptr};
