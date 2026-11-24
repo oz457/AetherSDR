@@ -53,6 +53,8 @@ private:
 #ifdef HAVE_WEBSOCKETS
     void buildUI();
     void updateTciStatus();
+    void setLineOutExpanded(bool expanded);
+    void updateLineOutToggle();
 
     RadioModel* m_model{nullptr};
     TciServer*  m_tciServer{nullptr};
@@ -66,6 +68,8 @@ private:
     QCheckBox* m_allowHl2HardwareChanges{nullptr};
     void updateHl2HardwareRow();
     QPushButton* m_rxProcessed{nullptr};
+    QPushButton* m_lineOutToggle{nullptr};   // "▸ Line Out recording" disclosure
+    QWidget*     m_lineOutDrawer{nullptr};   // holds the two Line Out options
     ControlAvailabilityRegistry* m_lineOutAvailability{nullptr};
     ControlAvailabilityRegistry* m_lineOutPcAudioOffAvailability{nullptr};
     QLineEdit*   m_tciPort{nullptr};
