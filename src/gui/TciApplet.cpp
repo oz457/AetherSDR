@@ -302,7 +302,10 @@ void TciApplet::buildUI()
 
     auto* rxProcessedRow = new QHBoxLayout;
     rxProcessedRow->setContentsMargins(4, 1, 4, 2);
-    m_rxProcessed = new QCheckBox(tr("RX audio through RX DSP (processed)"), this);
+    // Test build: a green toggle with the label Kurt knows; upstream shows the
+    // same setting (Tci.RxAudioSource) as the "RX audio through RX DSP" checkbox.
+    m_rxProcessed = new QPushButton(tr("Send AetherRX DSP audio over TCI"), this);
+    m_rxProcessed->setCheckable(true);
     m_rxProcessed->setObjectName(QStringLiteral("tciRxProcessed"));
     m_rxProcessed->setAccessibleName(tr("Send processed RX audio to TCI clients"));
     m_rxProcessed->setAccessibleDescription(tr(
@@ -317,14 +320,11 @@ void TciApplet::buildUI()
         "Receivers fed by DAX and Line Out are not affected. Off by default."));
     m_rxProcessed->setToolTip(m_rxProcessed->accessibleDescription());
     m_rxProcessed->setEnabled(false);
-    applyCanonSheet(m_rxProcessed, [] {
-        return QStringLiteral("QCheckBox { color: {{color.canon.inkSoft}}; font-size: 11px; }")
-            + canonIndicatorRules();
-    });
-    rxProcessedRow->addWidget(m_rxProcessed);
-    rxProcessedRow->addStretch();
+    m_rxProcessed->setStyleSheet(kGreenToggle);
+    m_rxProcessed->setFixedHeight(22);
+    rxProcessedRow->addWidget(m_rxProcessed, 1);
     outer->addLayout(rxProcessedRow);
-    connect(m_rxProcessed, &QCheckBox::toggled, this, [this](bool on) {
+    connect(m_rxProcessed, &QPushButton::toggled, this, [this](bool on) {
         if (m_tciServer) { m_tciServer->setRxAudioProcessed(on); }
     });
     // Port + Enable row (bottom)
