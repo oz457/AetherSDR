@@ -679,12 +679,13 @@ public:
             return samples.size() >= 2 && samples[0] == left && samples[1] == right;
         };
         const auto count = [&] { return f.packets[client].size(); };
+        const auto current = [&] { return f.server.processedRxGeneration(3); };
 
         check(!f.server.rxAudioProcessed(), "processed RX: raw is the default source");
         f.server.onSlicePcmReady(3, frame(raw, 128, 0.25f, -0.5f));
         check(lastIs(0.25f, -0.5f), "processed RX: raw slice audio flows by default");
         qsizetype before = count();
-        f.server.onProcessedSliceAudio(3, block(0.1f, 0.2f));
+        f.server.onProcessedSliceAudio(3, current(), block(0.1f, 0.2f));
         check(count() == before, "processed RX: processed audio is ignored while raw is selected");
 
         f.server.setRxAudioProcessed(true);
@@ -693,13 +694,13 @@ public:
         now += 20;
         f.server.onSlicePcmReady(3, frame(raw, 128, 0.25f, -0.5f));
         check(lastIs(0.25f, -0.5f), "processed RX: raw keeps the route until processed audio flows");
-        f.server.onProcessedSliceAudio(3, block(0.1f, 0.2f));
+        f.server.onProcessedSliceAudio(3, current(), block(0.1f, 0.2f));
         check(lastIs(0.1f, 0.2f), "processed RX: processed audio takes over the slice route");
         now += 20;
         before = count();
         f.server.onSlicePcmReady(3, frame(raw, 128, 0.25f, -0.5f));
         check(count() == before, "processed RX: raw frames are held back while processed is fresh");
-        f.server.onProcessedSliceAudio(3, block(0.3f, 0.4f));
+        f.server.onProcessedSliceAudio(3, current(), block(0.3f, 0.4f));
         check(lastIs(0.3f, 0.4f), "processed RX: the processed stream continues on its route");
 
         now += TciRxSourceSelector::kStaleMs - 50;
@@ -714,7 +715,7 @@ public:
         check(lastIs(0.5f, -0.25f), "processed RX: raw keeps flowing after the fallback");
 
         now += 20;
-        f.server.onProcessedSliceAudio(3, block(0.6f, 0.7f));
+        f.server.onProcessedSliceAudio(3, current(), block(0.6f, 0.7f));
         check(lastIs(0.6f, 0.7f), "processed RX: returning processed audio takes over again");
 
         f.server.setRxAudioProcessed(false);
@@ -724,14 +725,30 @@ public:
         f.server.onSlicePcmReady(3, frame(raw, 128, 0.25f, -0.5f));
         check(lastIs(0.25f, -0.5f), "processed RX: switching to raw hands the route back at once");
         before = count();
-        f.server.onProcessedSliceAudio(3, block(0.8f, 0.9f));
+        f.server.onProcessedSliceAudio(3, current(), block(0.8f, 0.9f));
         check(count() == before, "processed RX: late processed blocks are ignored after switching to raw");
 
         f.server.setRxAudioProcessed(true);
-        f.server.onProcessedSliceAudio(3, block(0.1f, 0.2f));
+        const quint64 inFlight = current();
+        f.server.onProcessedSliceAudio(3, inFlight, block(0.1f, 0.2f));
         f.server.retireSliceRx(3);
         check(!f.server.m_rxSource.processedOwns(3) && f.server.m_processedRx.count(3) == 0,
               "processed RX: removing the slice drops its processed stream");
+        // A block still on its way back from the audio thread when the
+        // slice is retired belongs to the old stream (#7380 review).
+        f.server.onProcessedSliceAudio(3, inFlight, block(0.2f, 0.3f));
+        check(!f.server.m_rxSource.processedOwns(3) && f.server.m_processedRx.count(3) == 0,
+              "processed RX: a late block after the slice is retired does not revive it");
+        f.backend->remove(3); raw.invalidate();
+        f.backend->add(3);
+        PcmProducer recreated; recreated.start(PcmPurpose::Slice, 3);
+        now += 20;
+        before = count();
+        f.server.onProcessedSliceAudio(3, inFlight, block(0.2f, 0.3f));
+        check(count() == before && !f.server.m_rxSource.processedOwns(3),
+              "processed RX: a late block of the removed slice does not take the recreated slice's route");
+        f.server.onSlicePcmReady(3, frame(recreated, 128, 0.35f, -0.45f));
+        check(lastIs(0.35f, -0.45f), "processed RX: the recreated slice's raw audio is delivered");
         f.server.setRxAudioProcessed(false);
     }
     static void resetIsolation()

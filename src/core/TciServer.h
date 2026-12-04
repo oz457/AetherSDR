@@ -263,7 +263,8 @@ private slots:
     // re-arms m_hwSensorsTimer for the earliest next one. Parked (stopped)
     // while the radio is disconnected; the reconnect re-arms it.
     void serviceHwSensors();
-    void onProcessedSliceAudio(int sliceId, const QByteArray& pcm24kStereoFloat);
+    void onProcessedSliceAudio(int sliceId, quint64 generation,
+                               const QByteArray& pcm24kStereoFloat);
 
 private:
     struct ClientState;
@@ -596,6 +597,14 @@ private:
     std::function<qint64()> m_rxSourceClock{[] { return TxCoordinator::monotonicMs(); }};
     struct ProcessedSliceRx { PcmProducer producer; };
     std::map<int, std::unique_ptr<ProcessedSliceRx>> m_processedRx;
+    // The generation of each slice's processed stream. Every release bumps
+    // it (one slice, or the floor for all), and a block coming back from the
+    // audio thread carries the generation it was sent with: a block of a
+    // retired or recreated slice then no longer matches and is dropped.
+    std::map<int, quint64> m_processedRxGeneration;
+    quint64 m_processedRxGenerationFloor{0};
+    quint64 m_processedRxGenerationCounter{0};
+    quint64 processedRxGeneration(int sliceId) const;
     bool sliceAudioWanted(int sliceId) const;
     void releaseProcessedRx(int sliceId, bool releaseRoutes);
     bool m_lineOutCaptureWanted{false};

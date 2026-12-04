@@ -6251,7 +6251,7 @@ QByteArray AudioEngine::runTciSliceDsp(ExternalRxAudioSourceState& source,
     return out ? *out : QByteArray{};
 }
 
-void AudioEngine::processTciSliceAudio(int sliceId, const QByteArray& pcm)
+void AudioEngine::processTciSliceAudio(int sliceId, quint64 generation, const QByteArray& pcm)
 {
     constexpr int kFrameBytes = 2 * static_cast<int>(sizeof(float));
     if (sliceId < 0 || pcm.isEmpty() || pcm.size() % kFrameBytes != 0
@@ -6265,8 +6265,13 @@ void AudioEngine::processTciSliceAudio(int sliceId, const QByteArray& pcm)
         ExternalRxAudioSourceState* source = tciSliceSource(sliceId);
         bool missing = false;
         out = runTciSliceDsp(*source, pcm, missing);
-        if (missing && !source->tciInitScheduled) {
+        // Once per configuration: a load that failed is not retried on every
+        // block, but any NR setting change (each bumps the generation) gets
+        // a fresh attempt instead of leaving this slice raw for good.
+        if (missing && (!source->tciInitScheduled
+                        || source->tciInitGeneration != m_dspConfigurationGeneration)) {
             source->tciInitScheduled = true;
+            source->tciInitGeneration = m_dspConfigurationGeneration;
             initId = source->id;
         }
     }
@@ -6277,11 +6282,14 @@ void AudioEngine::processTciSliceAudio(int sliceId, const QByteArray& pcm)
         if (!m_dspInitializationStopping) {
             m_dspInitializationTasks.addFuture(QtConcurrent::run([this, initId]() {
                 if (!ensureExternalKiwiSourceDspState(initId)) {
-                    return; // stays scheduled: no retry storm on a failing model
+                    return; // stays scheduled until the configuration changes
                 }
                 std::lock_guard<std::recursive_mutex> dspLock(m_dspMutex);
                 for (const auto& candidate : m_externalKiwiSources) {
-                    if (candidate && candidate->tciSliceTap && candidate->id == initId) {
+                    // Still pending means an earlier task is loading; that
+                    // one clears the flag when it is done.
+                    if (candidate && candidate->tciSliceTap && candidate->id == initId
+                        && !candidate->dspInitializationPending) {
                         candidate->tciInitScheduled = false;
                     }
                 }
@@ -6292,7 +6300,7 @@ void AudioEngine::processTciSliceAudio(int sliceId, const QByteArray& pcm)
         return;
     }
     m_tciSliceDspBlocks.fetch_add(1, std::memory_order_relaxed);
-    emit tciSliceProcessedAudioReady(sliceId, out);
+    emit tciSliceProcessedAudioReady(sliceId, generation, out);
 }
 
 void AudioEngine::releaseTciSliceDsp(int sliceId)
@@ -10730,6 +10738,15 @@ void AudioEngine::setRadioTransmitting(bool tx, bool ownedByUs)
     if (previous && !tx) {
         std::lock_guard<std::recursive_mutex> dspLock(m_dspMutex);
         if (m_nr2Enabled && m_nr2) m_nr2->resetTransient();
+        // The processed-TCI slice taps (#6864) are skipped during TX too, so
+        // their NR2 instances carry the same stale state into RX.
+        if (m_nr2Enabled) {
+            for (const auto& source : m_externalKiwiSources) {
+                if (source && source->tciSliceTap && source->nr2) {
+                    source->nr2->resetTransient();
+                }
+            }
+        }
     }
 
     emit radioTransmittingChanged(tx);

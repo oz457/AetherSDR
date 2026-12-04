@@ -3459,8 +3459,25 @@ bool TciServer::sliceAudioWanted(int sliceId) const
     return false;
 }
 
+quint64 TciServer::processedRxGeneration(int sliceId) const
+{
+    const auto it = m_processedRxGeneration.find(sliceId);
+    const quint64 own = it == m_processedRxGeneration.end() ? 0 : it->second;
+    return std::max(own, m_processedRxGenerationFloor);
+}
+
 void TciServer::releaseProcessedRx(int sliceId, bool releaseRoutes)
 {
+    // Blocks still on their way back from the audio thread belong to the
+    // stream released here; a new generation makes onProcessedSliceAudio()
+    // drop them instead of reviving it.
+    const quint64 next = ++m_processedRxGenerationCounter;
+    if (sliceId < 0) {
+        m_processedRxGenerationFloor = next;
+        m_processedRxGeneration.clear();
+    } else {
+        m_processedRxGeneration[sliceId] = next;
+    }
     for (auto it = m_processedRx.begin(); it != m_processedRx.end();) {
         if (sliceId >= 0 && it->first != sliceId) { ++it; continue; }
         it->second->producer.invalidate();
@@ -3478,10 +3495,12 @@ void TciServer::releaseProcessedRx(int sliceId, bool releaseRoutes)
     }
 }
 
-void TciServer::onProcessedSliceAudio(int sliceId, const QByteArray& pcm)
+void TciServer::onProcessedSliceAudio(int sliceId, quint64 generation, const QByteArray& pcm)
 {
     constexpr qsizetype kFrameBytes = 2 * sizeof(float);
     if (sliceId < 0 || pcm.isEmpty() || pcm.size() % kFrameBytes != 0) { return; }
+    // Sent before the slice was retired, recreated or switched to raw.
+    if (generation != processedRxGeneration(sliceId)) { return; }
     const auto action = m_rxSource.onProcessed(sliceId, m_rxSourceClock());
     if (action == TciRxSourceSelector::Action::Drop) { return; }
     const quint64 key = TciIoWorker::rxRouteKey(false, sliceId);
@@ -3662,8 +3681,9 @@ void TciServer::onSlicePcmReady(int sliceId, const PcmFrame& frame)
         // legacy view, so they stay raw (the unsupported-rate fallback).
         const QByteArray pcm = frame.legacyStereo24();
         if (!pcm.isEmpty()) {
-            QMetaObject::invokeMethod(m_audio, [audio = m_audio, sliceId, pcm] {
-                audio->processTciSliceAudio(sliceId, pcm);
+            const quint64 generation = processedRxGeneration(sliceId);
+            QMetaObject::invokeMethod(m_audio, [audio = m_audio, sliceId, generation, pcm] {
+                audio->processTciSliceAudio(sliceId, generation, pcm);
             }, Qt::AutoConnection);
         }
     }

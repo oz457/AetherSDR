@@ -378,8 +378,12 @@ public:
     // Never the speaker mix and independent of the PC audio device. Emits
     // nothing during TX, for misaligned input, or while an enabled NR
     // processor for this slice is still being prepared; TciServer falls back
-    // to the raw slice stream then. Audio thread.
-    Q_INVOKABLE void processTciSliceAudio(int sliceId, const QByteArray& pcm24kStereoFloat);
+    // to the raw slice stream then. generation is TciServer's token for the
+    // slice's current processed stream; it comes back unchanged so a block
+    // still in flight when the slice is retired is recognised as stale.
+    // Audio thread.
+    Q_INVOKABLE void processTciSliceAudio(int sliceId, quint64 generation,
+                                          const QByteArray& pcm24kStereoFloat);
     // Drops one slice's processing state, or every slice's with -1.
     Q_INVOKABLE void releaseTciSliceDsp(int sliceId);
     int tciSliceDspCount() const;
@@ -881,7 +885,8 @@ signals:
     void txTransportPcmReady(const QByteArray& int16Stereo, TxAudioSource source,
                              const AetherSDR::TxCoordinator::Context& context);
     // Processed TCI RX audio for one slice, 24 kHz stereo float32 (#6864).
-    void tciSliceProcessedAudioReady(int sliceId, const QByteArray& pcm24kStereoFloat);
+    void tciSliceProcessedAudioReady(int sliceId, quint64 generation,
+                                     const QByteArray& pcm24kStereoFloat);
     void modemTxAudioFinished(quint64 token, const AetherSDR::TxCoordinator::Context& context);
     // Local CW/CWX sidetone for the Client-Side QSO recorder (#2539), 24 kHz
     // stereo int16 — the recorder's native WAV format. Pumped on the audio
@@ -1025,7 +1030,11 @@ private:
         // A processed-TCI slice tap (#6864): never enabled, never mixed;
         // only its NR instances and client effects are used.
         bool tciSliceTap{false};
+        // An NR instance for this tap is being (or failed to be) prepared
+        // under m_dspConfigurationGeneration == tciInitGeneration. A later
+        // configuration schedules it again, so one failed load is not final.
         bool tciInitScheduled{false};
+        quint64 tciInitGeneration{0};
     };
 
     struct AutomationAudioCaptureChunk {
@@ -1420,6 +1429,7 @@ private:
 
     friend class AudioEngineRatesTestAccess;
     friend class AudioEngineTxInputMissingTestAccess;  // #7078
+    friend class AudioEngineTciSliceTestAccess;  // #6864
     void captureLineOutAudio(const QByteArray& pcm, int sampleRate);
     void resetLineOutCapture();
     PcmProducer m_lineOutProducer;
