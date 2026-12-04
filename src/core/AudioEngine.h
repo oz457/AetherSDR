@@ -2,6 +2,7 @@
 
 #include "core/PcmFrame.h"
 #include "core/DaxTxAudioPermit.h"
+#include "core/DaxTxFeedCounters.h"
 
 #include <QObject>
 #include "RxChainRunner.h"
@@ -45,6 +46,7 @@ class QThread;
 #include <functional>
 #include <algorithm>
 #include <memory>
+#include <QMutex>
 #include <deque>
 #include <vector>
 #include <cstdint>
@@ -305,6 +307,7 @@ public:
 
     // Client-side PC mic gain (0-100 → 0.0-1.0, applied before Opus encoding)
     void setPcMicGain(int level) { m_pcMicGain.store(qBound(0, level, 100) / 100.0f); }
+    int pcMicGain() const { return qRound(m_pcMicGain.load() * 100.0f); }
 
     // Opus TX encoding for SmartLink compressed audio
     void setOpusTxEnabled(bool on) { m_opusTxEnabled.store(on); }
@@ -330,6 +333,12 @@ public:
     // false: low-latency PC mic route (transmit dax=0, PCC 0x03E3 float32 stereo)
     void setDaxTxUseRadioRoute(bool on);
     bool daxTxUseRadioRoute() const { return m_daxTxUseRadioRoute.load(); }
+    // DAX/TCI transmit audio that entered the engine, how much left it as
+    // packets, and how much stopped at each gate and why. Read-only (#4640).
+    // `tci` is the TCI layer's own count of frames that never got this far.
+    QJsonObject daxTxFeedDiagnostics() const;
+    // TciServer hands over its worker's counters so one read covers both layers.
+    void setTciTxAudioCounters(std::shared_ptr<const TciTxAudioCounters> counters);
     void setTransmitting(bool tx);
     // Silences the mic ahead of the TX chain while still keyed (TX off delay
     // past its audio window). Quindar is generated later, so it still airs.
@@ -738,6 +747,8 @@ public:
     double rxBufferPeakMs() const { return m_rxBufferPeakMs.load(); }
     quint64 rxBufferUnderrunCount() const { return m_rxBufferUnderrunCount.load(); }
     int rxBufferSampleRate() const { return m_rxBufferSampleRate.load(); }
+    // 1 on a mono-only RX output, else 2 (#7616).
+    int rxDeviceChannelCount() const { return m_rxDeviceChannels.load(); }
     int rxPlaybackQueuedMs() const
     {
         return m_rxPlaybackQueuedMs.load(std::memory_order_relaxed);
@@ -1161,6 +1172,14 @@ private:
     // The existing friend fixture injects just the external device-open
     // boundary. An empty callback uses the real QAudioSink opener below.
     std::function<bool(int)> m_rxSinkOpener;
+    // Channels of the open RX device: 1 on a mono-only output such as a
+    // Bluetooth hands-free link, else 2. The mix stays stereo; only the final
+    // write and the device byte budget use this (#7616). Atomic: the bridge's
+    // endpoint snapshot reads it.
+    std::atomic<int> m_rxDeviceChannels{2};
+    // RX was asked for and not deliberately stopped, so a device change
+    // retries an open that failed (#7616).
+    bool m_rxStreamWanted{false};
     bool openRxSink(int producerRate);
     bool openRxSinkDevice(int producerRate);
     void closeRxSink();
@@ -1233,6 +1252,10 @@ private:
     std::atomic<bool>  m_allowBluetoothTelephonyOutput{false};
 #endif
     std::atomic<bool>  m_daxTxUseRadioRoute{false}; // false = low-latency route (dax=0)
+    DaxTxFeedCounters  m_daxTxFeed;
+    void noteDaxTxFeedDrop(DaxTxFeedDrop drop, const TxMicChannelNormalizer::Diagnostics* input = nullptr);
+    mutable QMutex     m_tciTxAudioCountersMutex;
+    std::shared_ptr<const TciTxAudioCounters> m_tciTxAudioCounters;
     std::atomic<bool>  m_transmitting{false}; // true when radio is in TX AND we own TX
     std::atomic<bool>  m_txMicHeld{false};
     std::atomic<bool>  m_radioTransmitting{false}; // true when radio is in TX (any owner)

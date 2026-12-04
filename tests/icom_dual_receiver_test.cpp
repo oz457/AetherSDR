@@ -24,6 +24,10 @@ using namespace AetherSDR::icom;
 
 namespace AetherSDR::icom {
 struct IcomStreamTestAccess {
+    static void replay(IcomStream& stream, std::uint16_t sequence)
+    {
+        stream.handleRetransmitRequest(buildRetransmitRequest(0, 0, sequence));
+    }
     static void capture(IcomStream& stream, std::vector<std::vector<std::uint8_t>>& packets)
     {
         stream.m_testWriter = [&packets](std::span<const std::uint8_t> packet) {
@@ -33,6 +37,14 @@ struct IcomStreamTestAccess {
     }
 };
 struct IcomCivBackendTestAccess {
+    static IcomStream& captureSerial(IcomCivBackend& backend,
+                                     std::vector<std::vector<std::uint8_t>>& packets)
+    {
+        IcomSession& session = *backend.m_session;
+        session.m_serial = new IcomStream(&session);
+        IcomStreamTestAccess::capture(*session.m_serial, packets);
+        return *session.m_serial;
+    }
     static void captureUplink(IcomCivBackend& backend,
                               std::vector<std::vector<std::uint8_t>>& packets)
     {
@@ -54,7 +66,7 @@ struct IcomCivBackendTestAccess {
             static_cast<qsizetype>(packet.size())));
     }
     static void requestMedia(IcomSession& session, std::vector<std::vector<std::uint8_t>>& packets,
-                              std::uint8_t hint, int channels = 0)
+                              std::uint8_t hint, int channels = 0, std::uint8_t modelHint = 0)
     {
         session.m_control = new IcomStream(&session);
         IcomStreamTestAccess::capture(*session.m_control,packets);
@@ -64,6 +76,7 @@ struct IcomCivBackendTestAccess {
         session.m_authOk = true;
         session.m_advertisedCivAddress = hint;
         session.m_params.rxChannels = channels;
+        session.m_params.modelHint = modelHint;
         session.requestStreamsIfReady();
     }
     static bool queuedPtt(IcomCivBackend& backend, bool key, const TxCoordinator::Operation& operation)
@@ -116,15 +129,42 @@ struct IcomCivBackendTestAccess {
         const QString hex = QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(wire.data()), wire.size()).toHex(' '));
         return std::ranges::any_of(b.m_civTrace, [&](const auto& row) { return row.outbound && row.hex == hex; });
     }
+    static std::size_t queueDepth(const IcomCivBackend& b) { return b.m_civScheduler.stats().queueDepth; }
+    static bool sentOrQueued(const IcomCivBackend& b, const std::vector<std::uint8_t>& wire)
+    {
+        return sent(b, wire) || std::ranges::any_of(b.m_civScheduler.m_queue,
+            [&](const auto& queued) { return queued.request.frame == wire; });
+    }
     static int borrowedSlot(const IcomCivBackend& b, int receiver) { return b.m_receivers[receiver].borrowedSlot; }
     static std::size_t snapshots(const IcomCivBackend& b) { return b.m_dualSavedPresets.size(); }
     static auto snapshot(const IcomCivBackend& b, int slot) { return b.m_dualSavedPresets.at({6, slot}); }
     static void audio(IcomCivBackend& b, const std::vector<float>& pcm) { b.onDualAudio(pcm); }
     static void monoAudio(IcomCivBackend& b, const std::vector<float>& pcm) { b.onAudio(pcm); }
-    static void pollLan(IcomCivBackend& b, bool overdue = false)
+    static void queueOperatorMenuRead(IcomCivBackend& b, int item)
     {
-        if (overdue) { b.m_lanOutputReadStartedAt = b.nowMs() - b.kLanOutputReadTimeoutMs; }
-        b.pollDualReceivers();
+        const auto frame = cmdReadSetting(b.m_session->civAddress(), item);
+        b.queueRead(frame, b.semanticKey(frame), IcomCivScheduler::Priority::Operator);
+    }
+    static bool inFlight(const IcomCivBackend& b, const std::vector<std::uint8_t>& frame)
+    {
+        return b.m_civScheduler.stats().inFlightKey == b.semanticKey(frame);
+    }
+    static void pollLan(IcomCivBackend& b) { b.pollDualReceivers(); }
+    // Makes a running AF/IF grace clock exactly one interval old as of now.
+    // With no clock running there is nothing to expire. pump() dispatches at
+    // nowMs() + 30, so a stamp can sit in the future; setting it, rather than
+    // subtracting, keeps the interval whole. The scheduler sees no time pass,
+    // so the caller completes every transaction with an injected reply.
+    static void expireLanGrace(IcomCivBackend& b)
+    {
+        if (b.m_lanOutputReadStartedAt) { b.m_lanOutputReadStartedAt = b.nowMs() - b.kLanOutputReadTimeoutMs; }
+    }
+    static bool holdRead(IcomCivBackend& b, const std::vector<std::uint8_t>& frame)
+    {
+        clearCommands(b);
+        b.queueRead(frame, b.semanticKey(frame), IcomCivScheduler::Priority::Control);
+        b.pumpCiv(b.nowMs());
+        return inFlight(b, frame);
     }
     static void clearSplit(IcomCivBackend& b) { b.m_dualSplit.reset(); }
     // Borrow Dualwatch so restoration has a readback to wait for, then lose the
@@ -227,46 +267,415 @@ std::vector<std::uint8_t> makeScope(int receiver, int mode, std::uint64_t a,
     return body;
 }
 
+void testAntennas(std::uint8_t model)
+{
+    using Access = IcomCivBackendTestAccess;
+    std::vector<std::vector<std::uint8_t>> packets;
+    RadioModel radio;
+    if (!radio.rebuildBackendForTest(QStringLiteral("icom"))) {
+        check(false, "Icom antenna test backend builds");
+        return;
+    }
+    auto& backend = static_cast<IcomCivBackend&>(*radio.backend());
+    Access::prepare(backend, model);
+    check(backend.createPanadapter(), "antenna test opens SUB");
+    Access::inject(backend, {0x07, 0xc2, 1});
+    Access::inject(backend, {0x27, 0x14, 1, 3});
+    Access::inject(backend, {0x0f, 0});
+    Access::inject(backend, {0x1c, 0, 0});
+    const bool twoPorts = model == 0x98;
+    const bool rxOnlyAnt4 = model == 0x8e;
+    const std::uint8_t upper = twoPorts ? 1 : 3;
+    if (twoPorts) {
+        Access::inject(backend, {0x1a, 0x05, 0x02, 0x75, 0});
+    } else if (rxOnlyAnt4) {
+        for (std::uint8_t item : {0x06, 0x07, 0x08}) {
+            Access::inject(backend, {0x1a, 0x05, 0x03, item, 1});
+        }
+    } else {
+        for (std::uint8_t item : {0x44, 0x45, 0x46, 0x47}) {
+            Access::inject(backend, {0x1a, 0x05, 0x03, item, static_cast<std::uint8_t>(item != 0x47)});
+        }
+    }
+    auto* main = radio.slice(0);
+    auto* sub = radio.slice(1);
+    if (!main || !sub) { check(false, "both antenna models exist"); return; }
+
+    Access::inject(backend, {0x29, 0, 0x12, 0, 0});
+    Access::inject(backend, {0x29, 1, 0x12, upper, 0});
+    const QString lastPort = QStringLiteral("ANT%1").arg(upper + 1);
+    check(main->rxAntenna() == "ANT1" && sub->rxAntenna() == lastPort,
+          "MAIN and SUB adopt independent radio antenna replies");
+    check(main->txAntenna() == "ANT1" && main->txAntennaList().size() == upper + 1
+          && sub->txAntennaList().isEmpty(), "TX follows the confirmed split receiver");
+    check(main->rxAntennaList().size() == upper + (rxOnlyAnt4 ? 1 : 2)
+          && main->rxAntennaList().contains(lastPort), "profile publishes its enabled connectors");
+
+    Access::inject(backend, {0x29, 0, 0x12, static_cast<std::uint8_t>(upper + 1), 0});
+    Access::inject(backend, {0x29, 0, 0x12, 0, 2});
+    Access::inject(backend, {0x29, 0, 0x12, 0});
+    Access::inject(backend, {0x29, 0, 0x12, upper, 0}, 6);
+    Access::inject(backend, {0x29, 0, 0x12, upper, 0}, 7, 0x51);
+    check(main->rxAntenna() == "ANT1", "malformed, foreign and stale-session replies preserve antenna state");
+
+    Access::clearCommands(backend);
+    sub->setRxAntenna(QStringLiteral("ANT1"));
+    check(sub->rxAntenna() == lastPort, "operator selection waits for radio readback");
+    check(Access::sent(backend, cmdSetReceiverAntenna(0x50, 1, {0, false})),
+          "SUB picker writes to SUB at the resolved address");
+    Access::inject(backend, {0xfa});
+    check(sub->rxAntenna() == lastPort, "NG keeps the previous antenna");
+    Access::inject(backend, {0x29, 1, 0x12, 0, 0});
+    check(sub->rxAntenna() == "ANT1" && main->rxAntenna() == "ANT1",
+          "SUB readback changes only SUB");
+
+    const auto write = cmdSetReceiverAntenna(0x50, 1, {upper, false});
+    const auto read = cmdReadReceiverAntenna(0x50, 1);
+    check(Access::confirmation(backend, write) == read && Access::key(backend, write) == Access::key(backend, read)
+          && Access::key(backend, read) != Access::key(backend, cmdReadReceiverAntenna(0x50, 0)),
+          "confirmation reads the selected port and has a receiver-specific generation");
+
+    check(Access::holdRead(backend, cmdReadReceiverAntenna(0x50, 0)),
+          "antenna read is in flight before the operator request");
+    check(backend.requestSliceRxAntenna(1, lastPort) == ReceiveDispatch::Dispatched,
+          "valid change queues behind a read");
+    Access::inject(backend, {0x1c, 0, 1});
+    Access::inject(backend, {0x29, 0, 0x12, 0, 0});
+    Access::pump(backend);
+    check(!Access::sent(backend, write)
+          && backend.requestSliceRxAntenna(1, lastPort) == ReceiveDispatch::Unsupported,
+          "PTT readback drops queued changes and refuses new ones");
+
+    Access::inject(backend, {0x1c, 0, 0});
+    const auto pttRead = buildFrameSub(0x50, cmd::kControl, control::kPtt);
+    check(Access::holdRead(backend, pttRead), "PTT read is in flight");
+    check(backend.requestSliceRxAntenna(1, lastPort) == ReceiveDispatch::Dispatched
+          && !Access::sent(backend, write),
+          "a switch queues behind the in-flight PTT read");
+    // Make the next dispatch eligible once the PTT reply retires its read.
+    QThread::msleep(IcomCivScheduler::kSlotMs);
+    Access::inject(backend, {0x1c, 0, 1});
+    check(!Access::inFlight(backend, pttRead) && !Access::sent(backend, write),
+          "the matching keyed PTT reply is adopted before the queued switch can dispatch");
+
+    Access::inject(backend, {0x1c, 0, 0});
+    const auto splitRead = buildFrame(0x50, cmd::kDuplex);
+    const auto mainWrite = cmdSetReceiverAntenna(0x50, 0, {upper, false});
+    check(Access::holdRead(backend, splitRead), "split read holds the MAIN TX antenna switch");
+    main->setTxAntenna(lastPort);
+    Access::inject(backend, {0x0f, 1});
+    Access::pump(backend);
+    check(!Access::sent(backend, mainWrite) && sub->txAntenna() == "ANT1",
+          "split ownership change cancels the queued MAIN TX antenna switch");
+
+    check(Access::holdRead(backend, splitRead), "split read holds the SUB RX antenna switch");
+    sub->setRxAntenna(lastPort);
+    Access::inject(backend, {0x0f, 0});
+    Access::pump(backend);
+    check(Access::sent(backend, write), "an RX picker request remains specific to SUB across split changes");
+
+    Access::inject(backend, {0x0f, 1});
+    Access::clearCommands(backend);
+    IcomStream& serial = Access::captureSerial(backend, packets);
+    sub->setTxAntenna(lastPort);
+    if (packets.empty() || !std::ranges::equal(serialPayload(packets.back()), write)) {
+        check(false, "the initial antenna switch reaches the injected serial writer");
+    } else {
+        const auto original = packets.back();
+        const std::uint16_t sequence = parseHeader(original).seq;
+        const auto beforeReplay = packets.size();
+        IcomStreamTestAccess::replay(serial, sequence);
+        check(packets.size() == beforeReplay + 1 && packets.back() == original,
+              "a current unkeyed antenna transaction can recover its lost packet");
+        Access::inject(backend, {0x1c, 0, 1});
+        const auto count = packets.size();
+        IcomStreamTestAccess::replay(serial, sequence);
+        check(packets.size() == count + 1 && packets.back().size() == kHeaderSize
+              && parseHeader(packets.back()).seq == sequence,
+              "a retry after key-up fills the missing sequence without replaying the relay switch");
+        Access::inject(backend, {0x1c, 0, 0});
+        IcomStreamTestAccess::replay(serial, sequence);
+        check(packets.back().size() == kHeaderSize,
+              "returning to receive does not revive an invalidated antenna switch");
+    }
+    check(Access::sent(backend, write) && sub->txAntenna() == "ANT1",
+          "TX picker changes the confirmed split receiver through the same readback path");
+    Access::inject(backend, {0xfb});
+    Access::inject(backend, {0x29, 1, 0x12, upper, 0});
+    check(sub->txAntenna() == lastPort && main->txAntennaList().isEmpty(),
+          "TX port is projected from the selected receiver's confirmed port");
+
+    Access::clearCommands(backend);
+    check(backend.requestSliceControl(0, {SliceControlRequest::Field::TxAntenna, lastPort})
+              == ReceiveDispatch::Unsupported
+          && !Access::sent(backend, cmdSetReceiverAntenna(0x50, 0, {upper, false})),
+          "the TX picker refuses MAIN while SUB is selected for transmit");
+
+    if (rxOnlyAnt4) {
+        Access::inject(backend, {0x29, 1, 0x12, 3, 1});
+        check(sub->rxAntenna() == "ANT4", "IC-7851 rejects ANT4 with RX-ANT flag");
+        Access::inject(backend, {0x1a, 0x05, 0x03, 0x08, 2});
+        Access::inject(backend, {0x29, 1, 0x12, 2, 1});
+        check(!sub->txAntennaList().contains("ANT4") && sub->rxAntennaList().contains("RX-ANT")
+              && sub->rxAntenna() == "RX-ANT" && sub->txAntenna() == "ANT3",
+              "IC-7851 RX-only ANT4 preserves the underlying TX connector");
+    } else {
+        Access::inject(backend, {0x29, 1, 0x12, upper, 1});
+        check(sub->rxAntenna() == "RX-ANT" && sub->txAntenna() == lastPort,
+              "RX-ANT overlay keeps the underlying port");
+        const std::vector<std::uint8_t> connector = twoPorts
+            ? std::vector<std::uint8_t>{0x1a, 0x05, 0x02, 0x75, 1}
+            : std::vector<std::uint8_t>{0x1a, 0x05, 0x03, 0x47, 1};
+        Access::inject(backend, connector);
+        check(!sub->rxAntennaList().contains("RX-ANT"), "external-device mode suppresses RX-ANT selection");
+    }
+    if (!twoPorts) {
+        const auto item = static_cast<std::uint8_t>(rxOnlyAnt4 ? 0x06 : 0x44);
+        Access::inject(backend, {0x1a, 0x05, 0x03, item, 0});
+        check(!sub->txAntennaList().contains("ANT2") && !sub->rxAntennaList().contains("ANT2"),
+              "disabled connector is withdrawn from both pickers");
+        Access::clearCommands(backend);
+        main->setRxAntenna(QStringLiteral("ANT2"));
+        Access::inject(backend, {0x29, 0, 0x12, 0, 0});
+        check(main->rxAntenna() == "ANT1"
+              && !Access::sent(backend, cmdSetReceiverAntenna(0x50, 0, {1, false})),
+              "a choice withdrawn while its menu was open preserves confirmed RX readback");
+    }
+}
+
+struct LanOutputStartup {
+    QStringList warnings;
+    int audioFrames = 0;
+    IcomCivBackend backend;
+    const int item;
+
+    explicit LanOutputStartup(std::uint8_t model)
+        : item(profileFor(*modelForId(model)).dualReceiver->lanOutputItem)
+    {
+        IcomCivBackendTestAccess::prepare(backend, model, false);
+        QObject::connect(&backend, &IRadioBackend::configurationWarning,
+                         [this](const QString& warning) { warnings.append(warning); });
+        QObject::connect(&backend, &IRadioBackend::audioFrameReady,
+                         [this](const PcmFrame&) { ++audioFrames; });
+    }
+
+    void reply(int value)
+    {
+        const auto frame = parseFrame(cmdWriteSetting(0x50, item, value));
+        std::vector<std::uint8_t> body{frame->cmd, frame->sub};
+        body.insert(body.end(), frame->data.begin(), frame->data.end());
+        IcomCivBackendTestAccess::inject(backend, body);
+    }
+
+    void feedAudio()
+    {
+        IcomCivBackendTestAccess::audio(backend, std::vector<float>(4096, 0.25f));
+        IcomCivBackendTestAccess::monoAudio(backend, std::vector<float>(2048, 0.25f));
+    }
+};
+
+void checkLanOutputStartup()
+{
+    using Access = IcomCivBackendTestAccess;
+    LanOutputStartup delayed(0x8e), unanswered(0x98), rejected(0xb2);
+    const auto afIf = cmdReadSetting(0x50, delayed.item);
+    Access::queueOperatorMenuRead(delayed.backend, 64);
+    Access::queueOperatorMenuRead(delayed.backend, 65);
+    for (auto* startup : {&delayed, &unanswered, &rejected}) {
+        Access::pollLan(startup->backend);
+        startup->feedAudio();
+        check(startup->warnings.isEmpty() && startup->audioFrames == 0,
+              "unknown LAN output withholds mono and stereo audio quietly at startup");
+    }
+    for (auto* startup : {&unanswered, &rejected}) {
+        check(Access::inFlight(startup->backend, cmdReadSetting(0x50, startup->item)),
+              "the initial AF/IF read is on the wire before testing a missing or negative reply");
+    }
+    Access::inject(rejected.backend, {0xfa});
+
+    // One real warning interval elapses on all three backends. No event loop
+    // runs: the delayed query stays queued, the unanswered query stays in flight.
+    QThread::msleep(5100);
+    Access::pollLan(delayed.backend);
+    check(!Access::sent(delayed.backend, afIf) && delayed.warnings.isEmpty(),
+          "over five seconds in the startup queue does not warn about an unsent AF/IF read");
+    Access::inject(delayed.backend, {0x1a, 0x05, 0x00, 0x65, 0x00});
+    Access::pump(delayed.backend);
+    check(Access::inFlight(delayed.backend, afIf), "AF/IF gets the first available startup control slot");
+    Access::inject(delayed.backend, {0x1a, 0x05, 0x00, 0x66, 0x00});
+    check(Access::inFlight(delayed.backend, afIf) && delayed.backend.profileMap().value("lanOutput") == -1,
+          "a reply for another menu item leaves AF/IF pending");
+    delayed.reply(0);
+    delayed.feedAudio();
+    check(delayed.audioFrames > 0 && delayed.warnings.isEmpty(),
+          "a valid AF reply after a long queue wait enables audio quietly");
+
+    for (auto* startup : {&unanswered, &rejected}) {
+        Access::pollLan(startup->backend);
+        Access::pollLan(startup->backend);
+        check(startup->warnings.size() == 1 && startup->warnings.first().contains("could not be read"),
+              "an unanswered or rejected AF/IF query warns once after dispatch");
+    }
+    for (auto* startup : {&delayed, &unanswered, &rejected}) {
+        const auto warnings = startup->warnings.size();
+        const int frames = startup->audioFrames;
+        startup->reply(1);
+        startup->feedAudio();
+        check(startup->audioFrames == frames && startup->warnings.size() == warnings + 1
+                  && startup->warnings.last().contains("output is IF"),
+              "confirmed IF withholds audio and has a distinct warning");
+        startup->reply(0);
+        startup->feedAudio();
+        check(startup->audioFrames > frames && startup->warnings.size() == warnings + 1,
+              "a later AF readback resumes audio without another warning");
+    }
+}
+
+// A reconnect starts a fresh AF/IF grace period. The second session does not
+// inherit the first session's AF readback, grace clock or one-warning latch.
+void checkLanOutputReconnect()
+{
+    using Access = IcomCivBackendTestAccess;
+    LanOutputStartup startup(0x98);
+    const auto afIf = cmdReadSetting(0x50, startup.item);
+    Access::pollLan(startup.backend);
+    const bool firstSent = Access::inFlight(startup.backend, afIf);
+    Access::expireLanGrace(startup.backend);
+    Access::pollLan(startup.backend);
+    startup.reply(0);
+    startup.feedAudio();
+    check(firstSent && startup.warnings.size() == 1 && startup.warnings.first().contains("could not be read")
+              && startup.audioFrames > 0,
+          "first session: an unanswered AF/IF read warns once, then AF enables audio");
+
+    startup.backend.disconnectRadio();
+    startup.warnings.clear();  // the first session's warning
+    Access::prepare(startup.backend, 0x98, false);
+    // Identification on the unstarted test session warns about mono LAN audio.
+    // Any other warning raised by the new session's identification stays.
+    startup.warnings.removeIf([](const QString& warning) { return warning.contains("mono LAN audio"); });
+    const int frames = startup.audioFrames;
+    startup.feedAudio();
+    check(startup.audioFrames == frames, "after a reconnect, audio waits for this session's AF readback");
+
+    Access::queueOperatorMenuRead(startup.backend, 92);  // IC-7610 DATA1 input, ahead of AF/IF
+    Access::pollLan(startup.backend);
+    Access::expireLanGrace(startup.backend);
+    Access::pollLan(startup.backend);
+    check(!Access::inFlight(startup.backend, afIf) && startup.warnings.isEmpty(),
+          "after a reconnect, the previous session's grace clock does not warn about an unsent read");
+    Access::inject(startup.backend, {0xfa});
+    Access::pump(startup.backend);
+    Access::pollLan(startup.backend);
+    check(Access::inFlight(startup.backend, afIf) && startup.warnings.isEmpty(),
+          "after a reconnect, the grace period starts when this session sends AF/IF");
+    Access::expireLanGrace(startup.backend);
+    Access::pollLan(startup.backend);
+    check(startup.warnings.size() == 1 && startup.warnings.first().contains("could not be read"),
+          "after a reconnect, an unanswered AF/IF read warns once again");
+    startup.reply(0);
+    startup.feedAudio();
+    check(startup.audioFrames > frames && startup.warnings.size() == 1,
+          "after a reconnect, an AF readback resumes audio");
+}
+
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
     TestSettingsProfile settings(QStringLiteral("icom-dual-receiver"));
     if (!settings.isValid()) { return 1; }
+    for (std::uint8_t model : {0x98, 0xb2, 0x8e}) { testAntennas(model); }
+    checkLanOutputStartup();
+    checkLanOutputReconnect();
     for (std::uint8_t model : {0x98, 0xb2, 0x8e}) {
+        using Access = IcomCivBackendTestAccess;
         IcomCivBackend backend;
-        QStringList warnings;
-        int audioFrames = 0;
-        QObject::connect(&backend, &IRadioBackend::configurationWarning,
-                         [&](const QString& warning) { warnings.append(warning); });
-        QObject::connect(&backend, &IRadioBackend::audioFrameReady,
-                         [&](const PcmFrame&) { ++audioFrames; });
-        IcomCivBackendTestAccess::prepare(backend, model, false);
-        warnings.clear();
-        IcomCivBackendTestAccess::pollLan(backend);
-        check(warnings.isEmpty(), "unknown LAN output allows a bounded initial read interval");
-        IcomCivBackendTestAccess::audio(backend, std::vector<float>(4096, 0.25f));
-        IcomCivBackendTestAccess::monoAudio(backend, std::vector<float>(2048, 0.25f));
-        check(audioFrames == 0, "unknown LAN output withholds both mono and stereo receive audio");
-        IcomCivBackendTestAccess::inject(backend, {0xfa});
-        IcomCivBackendTestAccess::pollLan(backend, true);
-        IcomCivBackendTestAccess::pollLan(backend, true);
-        check(warnings.size() == 1 && warnings.first().contains(QStringLiteral("could not be read")),
-              "unanswered or NAKed AF/IF read warns once after the deadline");
-        const auto setting = [&](int value) {
-            const auto frame = parseFrame(cmdWriteSetting(0x50, profileFor(*modelForId(model)).dualReceiver->lanOutputItem, value));
-            std::vector<std::uint8_t> body{frame->cmd, frame->sub};
-            body.insert(body.end(), frame->data.begin(), frame->data.end());
-            IcomCivBackendTestAccess::inject(backend, body);
-        };
-        setting(1);
-        check(warnings.size() == 2 && warnings.last().contains(QStringLiteral("output is IF")),
-              "confirmed IF has a distinct warning");
-        IcomCivBackendTestAccess::audio(backend, std::vector<float>(4096, 0.25f));
-        check(audioFrames == 0, "confirmed IF still withholds audio");
-        setting(0);
-        IcomCivBackendTestAccess::pollLan(backend, true);
-        IcomCivBackendTestAccess::audio(backend, std::vector<float>(4096, 0.25f));
-        check(audioFrames > 0 && warnings.size() == 2, "late AF readback resumes audio without another warning");
+        Access::prepare(backend, model);
+        for (std::uint8_t rx : {0, 1}) {
+            const std::uint8_t slot = rx + 1;
+            Access::inject(backend, {0x26, rx, 1, 0, slot});
+            const auto read = buildFrameSub(0x50, 0x29, rx, std::array<std::uint8_t, 2>{0x1a, 3});
+            Access::inFlightReadKey(backend, read);
+            Access::inject(backend, {0x29, rx, 0x1a, 3, static_cast<std::uint8_t>(0x20 + rx)});
+            const RxFilterControl control = backend.capabilities().filterControlForSlice(rx);
+            check(control.selectedPresetId == slot && control.presets.at(rx).widthHz == 1600 + 100 * rx,
+                  "receiver's confirmed mode and slot own the addressed BCD width");
+        }
+        Access::clearCommands(backend);
+        backend.requestSliceFilter(1, {150, 2750, SliceFilterRequest::Origin::ModeNormalization});
+        check(Access::queueDepth(backend) == 0 && !Access::sent(backend, buildFrameSub(
+                  0x50, 0x29, 1, std::array<std::uint8_t,3>{0x1a, 3, 0x30})),
+              "desktop mode normalization preserves the radio's saved filter width");
+        backend.setSliceFilterPreset(1, 3);
+        Access::pump(backend);
+        check(Access::sent(backend, buildFrameSub(0x50, 0x26, 1, std::array<std::uint8_t,3>{1, 0, 3})),
+              "FIL3 recall on SUB preserves mode/DATA and selects only the slot");
+        check(Access::queueDepth(backend) == 1, "only the slot readback follows the slot write");
+        const auto subRead = buildFrameSub(0x50, 0x29, 1, std::array<std::uint8_t,2>{0x1a, 3});
+        Access::inFlightReadKey(backend, subRead);
+        Access::inject(backend, {0x26, 1, 1, 0, 3});
+        Access::inject(backend, {0x29, 1, 0x1a, 3, 0x11});
+        const auto caps = backend.capabilities();
+        check(caps.filterControlForSlice(0).presets[0].widthHz == 1600
+              && caps.filterControlForSlice(1).presets[1].widthHz == 1700
+              && caps.filterControlForSlice(1).selectedPresetId == 3
+              && caps.filterControlForSlice(1).presets[2].widthHz == 1800,
+              "switching SUB slots preserves known widths for both receivers");
+
+        // A centred 1800 Hz USB passband uses width code 22 and PBT 0128.
+        Access::clearCommands(backend);
+        const int centre = passbandCentreHz("USB", 1800);
+        backend.requestSliceFilter(1, {centre - 900, centre + 900});
+        const std::array<std::vector<std::uint8_t>, 3> registers{{
+            {0x1a, 0x03, 0x22}, {0x14, 0x07, 0x01, 0x28}, {0x14, 0x08, 0x01, 0x28}
+        }};
+        for (const auto& reg : registers) {
+            check(Access::sentOrQueued(backend, buildFrameSub(0x50, 0x29, 1, reg)),
+                  "a SUB edit writes IF width and Twin PBT through 29 01");
+            check(!Access::sentOrQueued(backend, buildFrameSub(0x50, 0x29, 0, reg))
+                  && !Access::sentOrQueued(backend, buildFrame(0x50, reg.front(),
+                         std::span<const std::uint8_t>(reg).subspan(1))),
+                  "a SUB edit leaves MAIN and unaddressed passband registers alone");
+        }
+
+        Access::clearCommands(backend);
+        Access::inject(backend, {0x26, 1, 1, 0, 2});
+        check(Access::sentOrQueued(backend, subRead) && !Access::sentOrQueued(backend,
+                  buildFrameSub(0x50, 0x29, 0, std::array<std::uint8_t, 2>{0x1a, 3})),
+              "a SUB slot change reads SUB's width through 29 01");
+        backend.setSliceFilterPreset(1, 1);
+        const auto beforeConfirm = backend.capabilities().filterControlForSlice(1);
+        Access::inFlightReadKey(backend, subRead);
+        Access::inject(backend, {0x29, 1, 0x1a, 3, 0x05});
+        check(backend.capabilities().filterControlForSlice(1) == beforeConfirm,
+              "a width reply before the slot write is confirmed is ignored");
+
+        // FM has no width readback to trigger a later FIL highlight update.
+        int publishedSlot = 0;
+        const auto connection = QObject::connect(&backend, &IRadioBackend::capabilitiesChanged, [&] {
+            publishedSlot = backend.capabilities().filterControlForSlice(0).selectedPresetId;
+        });
+        Access::inject(backend, {0x26, 0, 5, 0, 2});
+        check(publishedSlot == 2, "a radio-reported FIL change publishes the selected FM preset");
+        QObject::disconnect(connection);
+    }
+    // Stock IC-7110 in Auto, then two explicit model choices at a different
+    // radio's factory address. A stale channel override cannot grant stereo.
+    struct MediaFixture {
+        std::uint8_t address, model;
+        int channels;
+        bool tx;
+    };
+    for (const MediaFixture row : {MediaFixture{0xBA, 0, 0, false},
+                                   MediaFixture{0x8E, 0xBA, 2, false},
+                                   MediaFixture{0xBA, 0xA2, 0, true}}) {
+        std::vector<std::vector<std::uint8_t>> packets;
+        IcomSession session;
+        IcomCivBackendTestAccess::requestMedia(session, packets, row.address, row.channels, row.model);
+        check(packets.size() == 1 && packets.front().size() > 0x73
+                  && packets.front()[0x71] == (row.tx ? 1 : 0)
+                  && packets.front()[0x72] == 4 && packets.front()[0x73] == (row.tx ? 4 : 0),
+              "the RS-BA1 request negotiates mono and sets TX permission from the chosen model");
     }
     for (const auto [hint,overrideChannels,expected] :
          {std::array<int,3>{0x98,0,16}, {0xb2,0,16}, {0x8e,0,16}, {0xa4,0,4}, {0x50,2,16}, {0x98,1,4}}) {
@@ -344,6 +753,8 @@ int main(int argc, char** argv)
         check(mainPan && subPan && mainPan->zoomPlacement() == PanZoomPlacement::FitAroundCenter
               && subPan->zoomPlacement() == PanZoomPlacement::CenterAllocation,
               "MAIN/SUB publish independent zoom placement for current upstream band/segment controls");
+        check(mainPan && subPan && !mainPan->viewHolds() && subPan->viewHolds(),
+              "MAIN in Center does not hold its view while SUB in SCROLL-F does: Lock view is per pan");
         check(spectra[0].size() == 689 * sizeof(float) && spectra[1].size() == 689 * sizeof(float),
               "both scopes preserve all 689 native bins");
         float centerBin = 0, farBin = 0;

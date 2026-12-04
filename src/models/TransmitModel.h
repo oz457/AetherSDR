@@ -126,6 +126,7 @@ public:
     bool    companderOn()           const { return m_companderOn; }
     int     companderLevel()        const { return m_companderLevel; }
     bool    daxOn()                 const { return m_daxOn; }
+    std::optional<bool> reportedDax() const { return m_reportedDax; }
     // `transmit dax` commands sent but not yet answered. Until the radio's
     // reply lands, a status for an EARLIER command can still arrive and put
     // daxOn() back to a value already superseded; daxRequested() is what the
@@ -284,9 +285,10 @@ public:
         TciHardware  = 1,   // TCI radio-direct PTT (e.g. Stream Deck plugin)
         Footswitch   = 2,   // future: serial-PTT or other hardware path
         Tune         = 3,   // local TUNE/two-tone carrier
-        Dax          = 4,   // external digital-audio PTT path
+        Dax          = 4,   // producer feeding this client's DAX TX stream
         Atu          = 5,   // internal automatic-tuner carrier
         Wspr         = 6,   // local generated WSPR audio
+        Cat          = 7,   // CAT PTT (rigctld, SmartSDR-CAT); carries no audio
     };
 
     // Source of the most recently *initiated* key-up. Set by the keying entry
@@ -740,6 +742,7 @@ private:
     bool    m_companderOn{false};
     int     m_companderLevel{0};
     bool    m_daxOn{false};
+    std::optional<bool> m_reportedDax;
     bool    m_sbMonitor{false};
     int     m_monGainSb{50};
 

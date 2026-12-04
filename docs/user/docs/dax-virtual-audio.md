@@ -61,7 +61,7 @@ The normal RTL limit remains one receiver. Additional inputs are for the process
 
 On FlexRadio, a digital program's audio from **AetherSDR TX** uses this client's DAX TX stream. Before transmitting, select your local TX slice and check that **TX stream** in **DAX Audio** reads **Selected** without **Audio blocked**. If it reads **Not selected** (for example, because another MultiFlex client's stream holds TX), click it while the radio is idle and wait for **Selected**. Put the TX slice in a digital mode (DIGU or DIGL) and initiate transmission separately in your program. Voice modes use your microphone.
 
-With MultiFlex, another client can select its own DAX TX stream. AetherSDR's label follows the radio's report, and deselection blocks its DAX transmit audio. Click **Selected** while idle to deselect AetherSDR's stream. These actions do not change the TX slice or global DAX input, key the radio, start audio, or restore a previous transmission. A later transmission needs a new operator action.
+With MultiFlex, another client can select its own DAX TX stream. AetherSDR's label follows the radio's report, and deselection blocks its DAX transmit audio. While the stream is deselected, a TCI key-up that carries audio is refused, with a notice on the panadapter saying the DAX TX stream is not selected. Click **Selected** while idle to deselect AetherSDR's stream. These actions do not change the TX slice or global DAX input, key the radio, start audio, or restore a previous transmission. A later transmission needs a new operator action.
 
 After a transmission ends, the toggle becomes available when the radio reports
 a settled receive state and local transmit preparation and cleanup have finished.
@@ -73,6 +73,25 @@ as the mic source. Stopping it restores the original source only in the same
 radio session and only if you have not selected a mic source since it started.
 This temporary selection is separate from DAX stream ownership and never keys
 the transmitter.
+
+### When AetherSDR creates its DAX TX stream
+
+AetherSDR creates its DAX TX stream when something below asks for one. Until then, **TX stream** reads **Not selected** and there is no stream to select. On a FlexRadio, the stream is created by:
+
+- **The TX stream toggle.** Clicking **Not selected** creates the stream if there is none and selects it. This does not key the radio.
+- **A TCI key-up that carries audio.** The stream is created at the key-up, not when the program connects. The key-up waits for the radio to confirm the new stream, for up to three seconds.
+- **The DAX bridge on Linux and macOS.** The stream is created when **DAX** is switched on, in any mode. The **Enabled** setting is remembered, so if DAX was left on, that is about three seconds after connecting. On Windows there is no built-in bridge, so this route does not apply.
+- **A digital TX mode on Linux and macOS.** When the TX slice is in DIGU, DIGL, RTTY, DFM, NFM or NT, at connect or when it changes to one of them, the stream is created and `transmit dax` is turned on, whether or not DAX is enabled. That includes a mode change made by a TCI or CAT program.
+- **AetherSDR's own audio sources.** AetherModem (AX.25), the WSPR beacon, the voice keyer and TX Playback create it when they start a transmission. RADE creates it when RADE is switched on for a slice.
+
+Two things do not create it:
+
+- **CAT keying.** A rigctld or SmartSDR-CAT key-up keys the radio without AetherSDR's stream. That is how a program using SmartSDR DAX transmits.
+- **The mic source.** The **MIC**/**PC** selection decides where voice audio comes from. It does not decide whether the DAX TX stream is created, and both streams can exist together.
+
+When the stream exists but reads **Not selected**, AetherSDR does not select it for you; [Transmit audio](#transmit-audio) above describes what is refused while it is deselected. The built-in WSPR beacon is the exception: it selects the stream for its frame and hands it back afterwards.
+
+To see which step is missing when audio is sent and no power comes out, read `txChain` in the automation bridge's `get daxtx`, or `tx_chain` in the report from **Help → Slice Troubleshooting…**. It names the first missing stage: no stream, not selected (and which client holds it), the radio's DAX source off while transmitting, the radio in receive, or the most recent audio not being sent, with the reason. If a DAX source change is pending, the report shows the last value received from the radio. WSPR requires the radio's DAX source. In a multi-client session, traffic from another TCI client leaves the transmitting client's last fault visible.
 
 ### Wiring WSJT-X (Linux and macOS)
 
@@ -156,12 +175,18 @@ The slice has no DAX channel, or the program is reading a different device.
 
 ### Transmit audio does not reach the radio
 
-The program sends to the wrong device, the TX slice is in a voice mode, or this app's DAX TX stream is not selected.
+The program sends to the wrong device, the TX slice is in a voice mode, or the wrong DAX TX stream is selected.
+
+**With SmartSDR DAX on Windows:** set the program's audio output to SmartSDR DAX's TX device and key over CAT (rigctld or SmartSDR-CAT). CAT keys the radio without AetherSDR's **TX stream**, so leave that toggle **Not selected**. Selecting it takes DAX TX away from SmartSDR DAX, and the radio then transmits no power.
+
+**With AetherSDR's own DAX:**
 
 1. Set the program's audio output to **AetherSDR TX**.
 2. Put the TX slice in a digital mode (DIGU or DIGL).
 3. With the radio idle and your local TX slice selected, click the **TX stream** toggle. Wait for **Selected** without **Audio blocked**, then initiate a new transmission in your program.
 4. If taking is disabled, read its tooltip for the current reason. Resolve an active transmission or profile load before requesting a handoff.
+
+On a FlexRadio, **MOX** or a PTT footswitch can key a DIGU or DIGL slice. With DAX enabled in the radio's TX settings, the radio uses its selected DAX TX stream. With DAX disabled, it uses the configured mic input. On other radios, the DIGU/DIGL voice preflight still applies, with RADE digital voice exempt.
 
 ### A DAX row is missing
 

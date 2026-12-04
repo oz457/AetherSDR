@@ -205,6 +205,27 @@ qsizetype alignedStereoFloatBytes(qsizetype bytes)
     return (std::max<qsizetype>(0, bytes) / kFrameBytes) * kFrameBytes;
 }
 
+// RX device bytes -> the stereo Float32 bytes the drain mixes (#7616).
+qsizetype rxStereoBytesForDevice(qsizetype deviceBytes, int deviceChannels)
+{
+    return deviceChannels == 1 ? deviceBytes * 2 : deviceBytes;
+}
+
+// The RX mix as one channel: the average of each frame, so centred audio keeps
+// its level and the sum cannot clip (#7616).
+QByteArray downmixStereoFloatToMono(const QByteArray& stereo)
+{
+    const qsizetype frames =
+        alignedStereoFloatBytes(stereo.size()) / (2 * static_cast<qsizetype>(sizeof(float)));
+    QByteArray mono(frames * static_cast<qsizetype>(sizeof(float)), Qt::Uninitialized);
+    const auto* in = reinterpret_cast<const float*>(stereo.constData());
+    auto* out = reinterpret_cast<float*>(mono.data());
+    for (qsizetype frame = 0; frame < frames; ++frame) {
+        out[frame] = 0.5f * (in[frame * 2] + in[frame * 2 + 1]);
+    }
+    return mono;
+}
+
 qsizetype audioBytesForMsAtRate(int sampleRate, int ms)
 {
     if (sampleRate <= 0 || ms <= 0) {
@@ -2075,7 +2096,11 @@ void AudioEngine::drainRxAudio(qsizetype freeBytes)
     const qsizetype capacity = m_audioSink ? m_audioSink->bufferSize() : 0;
     const qsizetype queued = std::clamp(capacity - freeBytes,
         qsizetype{0}, std::max(qsizetype{0}, capacity));
-    drainRxAudio(freeBytes, queued);
+    // Only an open device supplies device bytes; the Line Out budget is stereo.
+    const int channels =
+        (m_audioDevice && m_audioDevice->isOpen()) ? m_rxDeviceChannels.load() : 2;
+    drainRxAudio(rxStereoBytesForDevice(freeBytes, channels),
+                 rxStereoBytesForDevice(queued, channels));
 }
 
 void AudioEngine::drainRxAudio(qsizetype freeBytes, qsizetype playbackQueuedBytes)
@@ -2152,7 +2177,7 @@ void AudioEngine::drainRxAudio(qsizetype freeBytes, qsizetype playbackQueuedByte
                     source->prebuffering = true;
                 }
             }
-        } else if (m_rxJitterPrefillMs.load() <= 0) {
+        } else if (m_rxJitterPrefillMs.load() <= 0 && playbackQueuedBytes <= 0) {
             m_rxBufferUnderrunCount.fetch_add(1);
         }
         if (flexPresentationDelayMs > 0) {
@@ -2774,8 +2799,14 @@ void AudioEngine::drainRxAudio(qsizetype freeBytes, qsizetype playbackQueuedByte
         }
         captureLineOutAudio(chunk, sampleRate);
         if (retireInvalidPcmSources()) { return; }
-        len = m_audioDevice && m_audioDevice->isOpen()
-            ? m_audioDevice->write(chunk) : chunk.size();
+        if (!m_audioDevice || !m_audioDevice->isOpen()) {
+            len = chunk.size();
+        } else if (m_rxDeviceChannels.load() == 1) {
+            const qint64 written = m_audioDevice->write(downmixStereoFloatToMono(chunk));
+            len = written > 0 ? rxStereoBytesForDevice(written, 1) : written;
+        } else {
+            len = m_audioDevice->write(chunk);
+        }
         if (len > 0) {
             const qsizetype capturedBytes =
                 alignedStereoFloatBytes(
@@ -2814,8 +2845,10 @@ void AudioEngine::drainRxAudio(qsizetype freeBytes, qsizetype playbackQueuedByte
     }
 
     if (m_audioSink && sampleRate > 0) {
-        const qsizetype sinkBufferBytes = m_audioSink->bufferSize();
-        const qsizetype sinkFreeBytes = m_audioSink->bytesFree();
+        const qsizetype sinkBufferBytes =
+            rxStereoBytesForDevice(m_audioSink->bufferSize(), m_rxDeviceChannels.load());
+        const qsizetype sinkFreeBytes =
+            rxStereoBytesForDevice(m_audioSink->bytesFree(), m_rxDeviceChannels.load());
         const qsizetype sinkQueuedBytes =
             std::clamp(sinkBufferBytes - sinkFreeBytes,
                        static_cast<qsizetype>(0),
@@ -2905,7 +2938,7 @@ QJsonArray AudioEngine::audioEndpointDiagnostics() const
     rx["state"] = rxRunning ? audioStateName(m_audioSink->state()) : QStringLiteral("Stopped");
     rx["error"] = rxRunning ? audioErrorName(m_audioSink->error()) : QStringLiteral("NoError");
     rx["sample_rate_hz"] = rxRunning ? QJsonValue(m_rxBufferSampleRate.load()) : QJsonValue();
-    rx["channel_count"] = rxRunning ? QJsonValue(2) : QJsonValue();
+    rx["channel_count"] = rxRunning ? QJsonValue(m_rxDeviceChannels.load()) : QJsonValue();
     rx["sample_format"] = rxRunning ? QStringLiteral("Float") : QString();
     rx["producer_sample_rate"] = m_rxProducerRate.load();
     rx["resampling_active"] = rxRunning ? QJsonValue(m_rxOutputRate.load() != m_rxProducerRate.load()) : QJsonValue();
@@ -4149,6 +4182,7 @@ void AudioEngine::captureAutomationAudio(const QString& point,
 
 bool AudioEngine::startRxStream()
 {
+    m_rxStreamWanted = true;
     if (m_audioSink) return true;   // already running
 
     m_rxBuffer.clear();
@@ -4175,6 +4209,7 @@ bool AudioEngine::startRxStream()
     m_rxBufferMs.store(0.0);
     m_rxBufferPeakMs.store(0.0);
     m_rxBufferUnderrunCount.store(0);
+    m_rxJitterPrebuffering.store(m_rxJitterPrefillMs.load() > 0);
     m_rxBufferSampleRate.store(DEFAULT_SAMPLE_RATE);
     m_rxZombieTickCount = 0;
     m_rxStaleTickCount = 0;
@@ -4300,9 +4335,16 @@ bool AudioEngine::openRxSinkDevice(int producerRate)
     m_audioDevice = nullptr;
     QString lastRxError;
     bool triedFloatRung = false;
-    for (const QAudioFormat& candidate : rxLadder) {
+    for (QAudioFormat candidate : rxLadder) {
         if (candidate.sampleFormat() != QAudioFormat::Float)
             continue;   // RX drain writes Float PCM; Int16 rungs are for other sinks
+#ifndef Q_OS_MACOS
+        // QAudioSink::start() refuses a stereo format on a mono-only output (a
+        // Bluetooth hands-free link); open it mono and the drain downmixes (#7616).
+        // macOS keeps its telephony-route policy above (#1705).
+        if (dev.maximumChannelCount() == 1)
+            candidate.setChannelCount(1);
+#endif
         noteRxAttempt(candidate);
         auto* sink = new QAudioSink(dev, candidate, this);
         sink->setVolume(m_muted.load() ? 0.0f : m_rxVolume.load());
@@ -4322,6 +4364,7 @@ bool AudioEngine::openRxSinkDevice(int producerRate)
         if (io) {
             m_audioSink = sink;
             m_audioDevice = io;
+            m_rxDeviceChannels.store(candidate.channelCount() == 1 ? 1 : 2);
             setRxDeviceRate(candidate.sampleRate());
             if (triedFloatRung) {
                 noteRxFallback(QStringLiteral("preferred RX format unavailable -> %1 Hz")
@@ -4385,12 +4428,12 @@ bool AudioEngine::openRxSinkDevice(int producerRate)
         }, Qt::QueuedConnection);
     });
     qCWarning(lcAudio) << "AudioEngine: RX stream started at" << m_rxOutputRate.load() << "Hz"
-                       << "device:" << dev.description();
+                       << "ch:" << m_rxDeviceChannels.load() << "device:" << dev.description();
     m_rxBufferSampleRate.store(m_rxOutputRate.load());
     AudioSummaryLogger::RxSinkSummary summary;
     summary.deviceDescription = dev.description();
     summary.sampleRate = m_rxOutputRate.load();
-    summary.channelCount = 2;
+    summary.channelCount = m_rxDeviceChannels.load();
     summary.sampleFormat = QAudioFormat::Float;
     summary.resamplingActive = (m_rxOutputRate.load() != m_rxProducerRate.load());
     summary.fallbackOccurred = rxFallbackOccurred;
@@ -4552,6 +4595,7 @@ void AudioEngine::captureLineOutAudio(const QByteArray& pcm, int sampleRate)
 
 void AudioEngine::stopRxStream()
 {
+    m_rxStreamWanted = false;
     stopSidetoneStream();
     stopQuindarLocalSink();
     if (m_lineOutCaptureEnabled) {
@@ -4598,6 +4642,7 @@ void AudioEngine::closeRxSink()
     m_pendingRxSinkRate.reset();
     m_rxSinkProducerRate = 0;
     m_audioDevice = nullptr;
+    m_rxDeviceChannels.store(2);
     m_rxPlaybackQueuedMs.store(0, std::memory_order_relaxed);
     if (m_audioSink) {
         // Null out m_audioSink BEFORE stopping so that the stateChanged
@@ -4923,8 +4968,10 @@ void AudioEngine::flushRxDevice()
         qCWarning(lcAudio) << "AudioEngine: RX sink restart after PCM retirement failed"
                           << m_audioSink->error();
         // A failed restart must not leave a nonnull sink that makes a later
-        // startRxStream() report success while the timer has no device.
+        // startRxStream() report success while the timer has no device. RX is
+        // still wanted, so a device change retries it.
         stopRxStream();
+        m_rxStreamWanted = true;
     }
 }
 
@@ -10113,7 +10160,10 @@ void AudioEngine::setDaxTxAudioRoute(quint32 streamId, const DaxTxAudioPermit& p
 void AudioEngine::emitDaxTxPacket(const QByteArray& packet, const TxCoordinator::Context& context)
 {
     if (m_daxTxAudioPermit.permitsStream(m_txStreamId.load())) {
+        m_daxTxFeed.notePacketSent();
         emit txPacketReady(packet, context, m_daxTxAudioPermit);
+    } else {
+        noteDaxTxFeedDrop(DaxTxFeedDrop::PacketNotPermitted);
     }
 }
 
@@ -10213,8 +10263,8 @@ void AudioEngine::setOutputDevice(const QAudioDevice& dev, AudioDeviceSelection 
         s.save();
     }
 
-    // Restart RX stream if running
-    if (m_audioSink) {
+    // Restart RX if running, or retry it if its last open failed (#7616).
+    if (m_audioSink || m_rxStreamWanted) {
         stopRxStream();
         startRxStream();
     }
@@ -10248,7 +10298,7 @@ void AudioEngine::setInputDevice(const QAudioDevice& dev, AudioDeviceSelection s
 void AudioEngine::setAllowBluetoothTelephonyOutput(bool on)
 {
     const bool changed = (m_allowBluetoothTelephonyOutput.exchange(on) != on);
-    if (!changed || !m_audioSink) {
+    if (!changed || (!m_audioSink && !m_rxStreamWanted)) {
         return;
     }
 
@@ -10317,22 +10367,29 @@ void AudioEngine::sendModemTxAudio(const QByteArray& float32pcm, const TxCoordin
         // modem reaches here on a host-modulating radio (RADE is Flex-only). The AFSK
         // amplitude is fixed (kTxAfskAmplitude = 0.35, -9.12 dBFS) and the packet dialog
         // has no level control, so the mic slider is its only level; EngineGenerated
-        // would bypass it and pin packet 7.71 dB under the 0.85 (-1.41 dBFS) ALC target.
+        // would bypass it and pin packet 8.67 dB under the 0.95 (-0.45 dBFS) ALC target.
         feedDaxTxAudioInternal(float32pcm, /*markExternalSource=*/false,
                                /*forceRadioDaxRoute=*/true,
                                TxAudioSource::Microphone, context);
         return;
     }
 
-    if (!m_daxTxAudioPermit.permitsStream(m_txStreamId.load())) { return; }
+    // The modem producers (AX.25, RADE, voice keyer, TX playback) are counted
+    // with the rest of the DAX path (#4640).
+    if (!float32pcm.isEmpty()) { m_daxTxFeed.noteBlock(); }
+    if (!m_daxTxAudioPermit.permitsStream(m_txStreamId.load())) {
+        noteDaxTxFeedDrop(DaxTxFeedDrop::StreamNotSelected);
+        return;
+    }
     if (!selectTxContext(context)) {
+        noteDaxTxFeedDrop(DaxTxFeedDrop::NoTxContext);
         return;
     }
 
     // Gate modem audio on PTT (prevents radio pre-buffer build-up)
     if (!m_transmitting) {
-        qCWarning(lcAudio) << "AudioEngine: sendModemTxAudio PTT gate closed —"
-                           << float32pcm.size() << "bytes dropped (EOO race?)";
+        // One line per episode from the counter, not a warning for every block.
+        noteDaxTxFeedDrop(DaxTxFeedDrop::RadioNotTransmitting);
         return;
     }
 
@@ -10476,6 +10533,8 @@ void AudioEngine::setRadioTransmitting(bool tx, bool ownedByUs)
         return;
 
     if (tx) {
+        // The tx_chain verdict judges audio outcomes newer than this key-up.
+        m_daxTxFeed.noteKeyUp();
         // The radio really is transmitting OUR over — attributed to us and not
         // a tune carrier — so if our keyer has fired this over it is a genuine
         // CW over and the pump may own the recorder's TX slot. The interlock's
@@ -10536,12 +10595,53 @@ void AudioEngine::setDaxTxUseRadioRoute(bool on)
                    << "stream=0x" + QString::number(m_txStreamId, 16);
 }
 
+void AudioEngine::noteDaxTxFeedDrop(DaxTxFeedDrop drop, const TxMicChannelNormalizer::Diagnostics* input)
+{
+    if (!m_daxTxFeed.noteDrop(drop, TxCoordinator::monotonicMs())) {
+        return;
+    }
+    // One line per episode, not per block; see TxAudioDropCounters.
+    QString line = QStringLiteral("AudioEngine: DAX TX audio dropped before the radio,")
+        + QLatin1Char(' ') + QStringLiteral("reason=%1").arg(DaxTxFeedCounters::name(drop))
+        + QLatin1Char(' ') + QStringLiteral("count=%1").arg(m_daxTxFeed.drops(drop))
+        + QLatin1Char(' ') + QStringLiteral("blocks_in=%1").arg(m_daxTxFeed.blocks())
+        + QLatin1Char(' ') + QStringLiteral("packets_sent=%1").arg(m_daxTxFeed.packetsSent());
+    if (input) {
+        line += QStringLiteral(" bytes=%1 rate=%2 channels=%3")
+                    .arg(input->inputBytes).arg(input->inputSampleRate).arg(input->inputChannels);
+    }
+    if (DaxTxFeedCounters::expectedWhenIdle(drop)) { qCInfo(lcDax).noquote() << line; }
+    else { qCWarning(lcDax).noquote() << line; }
+}
+
+QJsonObject AudioEngine::daxTxFeedDiagnostics() const
+{
+    QJsonObject feed = m_daxTxFeed.toJson();
+    std::shared_ptr<const TciTxAudioCounters> tci;
+    {
+        QMutexLocker lock(&m_tciTxAudioCountersMutex);
+        tci = m_tciTxAudioCounters;
+    }
+    feed[QStringLiteral("tci")] = tci ? QJsonValue(tci->toJson()) : QJsonValue();
+    return feed;
+}
+
+void AudioEngine::setTciTxAudioCounters(std::shared_ptr<const TciTxAudioCounters> counters)
+{
+    QMutexLocker lock(&m_tciTxAudioCountersMutex);
+    m_tciTxAudioCounters = std::move(counters);
+}
+
 void AudioEngine::feedDaxTxAudio(const QByteArray& inPcm, const TxCoordinator::Context& context)
 {
     // The built-in WSPR source owns the DAX TX stream for its one-shot frame.
     // Ignore concurrent external DAX/TCI samples instead of interleaving two
     // unrelated packet producers.
     if (m_wsprBeacon && m_wsprBeacon->isActive()) {
+        if (!inPcm.isEmpty()) {
+            m_daxTxFeed.noteBlock();
+            noteDaxTxFeedDrop(DaxTxFeedDrop::WsprActive);
+        }
         return;
     }
     feedDaxTxAudioInternal(inPcm, true, false, TxAudioSource::ClientLeveled, context);
@@ -10635,7 +10735,11 @@ void AudioEngine::feedDaxTxAudioInternal(const QByteArray& inPcm,
     // its modulator runs here, fed from the final-monitor tap below. Gating this
     // path on the stream id dropped every TCI/DAX frame on such a radio, so
     // WSJT-X keyed the rig and transmitted silence. See setHostModulation().
-    if (!m_hostModulation && !m_daxTxAudioPermit.permitsStream(m_txStreamId.load())) { return; }
+    m_daxTxFeed.noteBlock();
+    if (!m_hostModulation && !m_daxTxAudioPermit.permitsStream(m_txStreamId.load())) {
+        noteDaxTxFeedDrop(DaxTxFeedDrop::StreamNotSelected);
+        return;
+    }
 
     // Mark TCI as the active TX-audio source. While this timer is fresh,
     // onTxAudioReady() suppresses the local mic capture path so the two
@@ -10707,12 +10811,16 @@ void AudioEngine::feedDaxTxAudioInternal(const QByteArray& inPcm,
         // a beacon transmits at the level it was generated, so the tag must be right.
         emit txFinalMonitorPcmReady(out, source);
         if (selectTxContext(context)) {
+            m_daxTxFeed.noteHostBlock();
             emit txTransportPcmReady(out, source, context);
+        } else {
+            noteDaxTxFeedDrop(DaxTxFeedDrop::NoTxContext);
         }
         return;
     }
 
     if (!selectTxContext(context)) {
+        noteDaxTxFeedDrop(DaxTxFeedDrop::NoTxContext);
         return;
     }
     const bool useRadioDaxRoute = forceRadioDaxRoute || m_daxTxUseRadioRoute;
@@ -10727,6 +10835,7 @@ void AudioEngine::feedDaxTxAudioInternal(const QByteArray& inPcm,
         if (!m_radioTransmitting) {
             m_daxPreTxBuffer.clear();
             m_txFloatAccumulator.clear();
+            noteDaxTxFeedDrop(DaxTxFeedDrop::RadioNotTransmitting);
             return;
         }
 
@@ -10741,7 +10850,10 @@ void AudioEngine::feedDaxTxAudioInternal(const QByteArray& inPcm,
     }
 
     // Radio-native DAX route (dax=1): block DAX audio only when mic voice TX is active.
-    if (!forceRadioDaxRoute && m_transmitting && !m_daxTxMode) return;
+    if (!forceRadioDaxRoute && m_transmitting && !m_daxTxMode) {
+        noteDaxTxFeedDrop(DaxTxFeedDrop::MicVoiceActive);
+        return;
+    }
     m_daxPreTxBuffer.clear();
 
     // Convert float32 stereo → int16 mono (reduced BW format, PCC 0x0123).
@@ -10762,10 +10874,7 @@ void AudioEngine::feedDaxTxAudioInternal(const QByteArray& inPcm,
         // block was refused as oversized, which is a real fault that would
         // otherwise drop TX audio with nothing in the log at any level.
         if (daxDiagnostics.inputRejected) {
-            qCWarning(lcAudio) << "AudioEngine: rejected oversized DAX TX block"
-                               << "bytes:" << daxDiagnostics.inputBytes
-                               << "rate:" << daxDiagnostics.inputSampleRate
-                               << "channels:" << daxDiagnostics.inputChannels;
+            noteDaxTxFeedDrop(DaxTxFeedDrop::InputRejected, &daxDiagnostics);
         }
         return;
     }

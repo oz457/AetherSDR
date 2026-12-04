@@ -9,6 +9,7 @@
 #include <QVariantMap>
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -46,6 +47,8 @@ public:
         // 0 auto-selects stereo RX from a high-end factory-address hint; 1/2
         // explicitly choose transport shape for a customized CI-V bus address.
         int rxChannels = 0;
+        // Explicit chooser hint for the media request, which precedes CI-V identification.
+        std::uint8_t modelHint = 0;
         // Whether to negotiate a transmit channel at all. False leaves the
         // radio with no TX codec, which is a stronger guarantee than simply
         // not sending audio — a receive-only session cannot key by accident.
@@ -78,6 +81,7 @@ public:
     Q_INVOKABLE void stop();
 
     [[nodiscard]] bool isConnected() const noexcept { return m_connected; }
+    [[nodiscard]] bool ownsCivStream() const noexcept;
     [[nodiscard]] std::uint8_t advertisedCivAddress() const noexcept { return m_advertisedCivAddress; }
     [[nodiscard]] QString deviceName() const { return m_deviceName; }
     [[nodiscard]] const RadioId& radioId() const noexcept { return m_radioId; }
@@ -91,7 +95,8 @@ public:
 
     // Send one CI-V frame. Frames are built by CivCodec's cmd* helpers.
     void sendCiv(std::span<const std::uint8_t> frame,
-                 const std::optional<TxCoordinator::Command>& command = {});
+                 const std::optional<TxCoordinator::Command>& command = {},
+                 std::function<bool()> replayAllowed = {});
     // Re-open only the RS-BA1 CI-V data pipe while retaining the authenticated
     // control and audio streams. The backend owns the bounded retry policy.
     [[nodiscard]] bool reopenCivPipe();

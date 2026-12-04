@@ -1,4 +1,50 @@
-# Shared Icom MAIN/SUB Ethernet bring-up
+# Shared Icom MAIN/SUB network bring-up
+
+## IC-7110 Wi-Fi receive profile
+
+The IC-7110 uses the IC-9700's single-pan waveform path. Nigel Fenton
+documented the IC-9700 receiver ownership and selectable scope on hardware
+and identified the IC-7110 as a related model in [RFC #4840](https://github.com/aethersdr/AetherSDR/issues/4840).
+The proposed IC-7110 support is tracked in [RFC #7506](https://github.com/aethersdr/AetherSDR/issues/7506).
+
+The IC-7110's two RF groups can receive simultaneously. CI-V exposes one selectable 475-point scope
+with a maximum ordinate of 160. The source byte identifies MAIN or SUB on
+each sweep. `27 12` confirms which source the operator selected. The backend
+discards delayed waveforms from the previous source.
+
+| Radio readback | Meaning in the IC-7110 profile |
+| --- | --- |
+| `19 00 BA` | IC-7110 identity. The CI-V envelope supplies the configured bus address. |
+| `07 D2` | Selected front-panel control band. Polling leaves this selection alone. |
+| `16 59` | Dualwatch. An explicit on/off request is followed by a state read. |
+| `25 00` and `26 00` | MAIN's selected VFO frequency and complete mode/DATA/filter state. Selector `01` refers to MAIN's other VFO. |
+| `27 12` and `27 00` | Selected scope and tagged waveform. SUB is a preview while the single app slice belongs to MAIN. |
+| `27 13` | Single scope. |
+| `1A 05 01 22` | Wi-Fi AF/IF output, read-only. Confirmed AF enables the shared mono station monitor. IF and unknown output keep it silent. |
+
+The default receive limits are 30 kHz–146 MHz and 430–440 MHz. Japan, unspecified markets and other variants use this profile. [Icom Japan receiver specifications](https://www.icom.co.jp/lineup/products/IC-7110/?open=4)
+
+Selecting United States extends the low range through 148 MHz and uses 420–450 MHz for UHF. Selecting Europe keeps the default limits and adds a 4 m band button for 70–70.5 MHz within the continuous low receive range. These software limits combine the Japanese receive baseline, Icom’s advertised regional bands and the applicable amateur allocations. The full general-coverage limits for US and European hardware still need confirmation. [Icom regional announcement](https://www.icomjapan.com/news/4765/) · [US allocations](https://www.arrl.org/frequency-bands) · [IARU Region 1 band plans](https://www.iaru-r1.org/on-the-air/band-plans/)
+
+The selected region limits tuning requests from AetherSDR. The slice follows
+well-formed MAIN frequency reports within the widest known envelope, including
+reports outside the selected region's tuning limits.
+
+Power
+ratings depend on band and regional variant. PTT, TUNE and transmit audio
+are disabled in this profile. Synthetic CI-V fixtures follow
+[Icom's A7894-4J reference guide](https://www.icom.co.jp/support/manual/9102/).
+The IC-7110 has not undergone `radiocert tune`. Hardware qualification still
+needs the unit's firmware and region, paired panel and CI-V observations,
+an attempt to select the SUB scope with Dualwatch off, and a recording that
+establishes which receiver is audible on Wi-Fi. Same-group tuning can mute SUB
+while Dualwatch remains on.
+
+The offline automation bridge captured the [model chooser](assets/icom-dual-receiver/ic-7110-connection.png)
+and the [SUB scope preview](assets/icom-dual-receiver/ic-7110-sub-preview.png).
+The preview shows the fixture's SUB spectrum with the MAIN slice marked out of capture.
+
+## Shared two-scope receiver profiles
 
 The modern-scope IC-7851 profile uses the same receiver state, scope decoder,
 spectrum/waterfall presentation, native tuning and RX audio routing as IC-7610
@@ -6,6 +52,18 @@ and IC-7760. Its model data supplies LAN menus 0056/0062–0066, codec negotiati
 the measured relative display slope of 0.72 dB/unit and REF range −20…+20 dB.
 The absolute dBm floor remains estimated. No model-specific renderer or audio
 processor is installed.
+
+FIL slot selection uses `26` with the receiver’s current mode and DATA variant.
+Filter edits and readbacks target `29 00` (MAIN) or `29 01` (SUB) with IF width
+`1A 03` and Twin PBT `14 07/08`. A slot selection only requests the slot.
+Width and PBT readbacks supply that receiver’s passband.
+
+On the lab IC-7851, MAIN in USB-D1 and SUB in USB recalled separate widths
+across FIL1, FIL2 and FIL3. With both receivers in USB, DATA off and FIL2,
+an addressed MAIN edit from 3400 to 2200 Hz returned 2200 Hz on both addressed
+reads. Restoring 3400 Hz restored both. Receiver addressing selects the control
+target; the radio determines which saved filter memory the two receivers use.
+This shared-memory observation applies to the tested IC-7851.
 
 ## IC-7851 lab learnings
 
@@ -122,11 +180,12 @@ were checked, not that this app was tested on that hardware.
 | Frequency | `25 rr` reads/writes absolute MAIN/SUB. A selected-band transceive push prompts addressed reconciliation; it cannot overwrite an arbitrary receiver cache. |
 | Mode | `26 rr` retains base mode, DATA OFF/D1/D2/D3 and FIL1/FIL2/FIL3. Writes carry all fields and use an addressed readback. The existing neutral mode vocabulary collapses the DATA variant in the displayed label; the backend retains the actual enum. |
 | Other receiver controls | Only explicitly supported command families use `29 rr`. Shared PTT, split, modulation menus and scope commands are not wrapped. Generic ACK/NG is serialized by the existing scheduler. MAIN and SUB use separate semantic generations. |
+| Antenna routing | A receiver-addressed `12` read confirms the selected connector and RX-ANT state. The IC-7610 has two ports and the IC-7760 and IC-7851 have four. The backend reads the model's connector configuration, checks receive status before switching, and follows confirmed split for the transmit port. |
 | Scope | Two independent decoders, 689 amplitudes each, documented 0–200 range. Each normal Ethernet sweep has 704 data bytes after `27 00`, including 15 metadata bytes. Truncated/oversized traces and invalid selectors are rejected. Out-of-range clears only its receiver. |
 | Frequency axes | Center mode is center ± half-span. Fixed and scroll modes report actual lower/upper edges. Bytes already run from low to high RF; there is no IQ conjugation or FFT half-rotation. RadioModel derives spectrum and waterfall from the same bins and geometry. |
 | Zoom | Center mode snaps to the eight native spans, 5 kHz–1 MHz total width. Fixed/Scroll-F drag and zoom use kHz-rounded edge windows. Each receiver borrows a slot not selected/reserved by the other scope, saves the range/slot preset before writing, and restores saved presets/selections during normal disconnect. |
 | RX audio | Stereo PCM16 RX and mono PCM16 TX are negotiated independently at 48 kHz. Stereo packet fragments retain complete interleaved frames. The IC-7851 live capture confirms channel 0 MAIN/channel 1 SUB; the other dual profiles use the same documented mapping. Each receiver has its own persistent 48→24 kHz converter and decoder feed. Speakers get a bounded equal mix with local per-slice gain/mute/balance. |
-| LAN AF/IF | Read-only inspection of the model's AF/IF menu. IF and unknown output are not played as demodulated AF. An unanswered read warns once after five seconds; a later AF reply resumes audio. No connect-time AF/IF menu rewrite. IC-7610 item 86; IC-7760 item 123; IC-7851 item 56. |
+| LAN AF/IF | Read-only inspection of the model's AF/IF menu early in startup. PC receive audio waits for AF. If the setting is still unknown five seconds after the first query is sent, warn once. A later AF reply resumes audio. No connect-time AF/IF menu rewrite. IC-7610 item 86, IC-7760 item 123, IC-7851 item 56. |
 | TX routing | One global PTT and one mono uplink. Editing focus does not move TX. Radio split readback selects MAIN or SUB; `1C 03` reports actual TX frequency. Key-on waits for receiver frequency/mode and split readback. Existing operation admission, queued-audio cancellation, PTT readback and fail-safe unkey remain in place. |
 | Modulation | IC-7610 LAN=05, DATA OFF item 91, D1/D2/D3 items 92/93/94. IC-7760 LAN=09, DATA OFF item 129, D1/D2/D3 items 130/131/132. Diagnostics follow the actual transmit receiver's DATA variant. IC-7851 LAN=09, DATA OFF item 63, D1/D2/D3 items 64/65/66. PC Audio continues to change DATA OFF only on operator request. |
 
@@ -144,7 +203,8 @@ session: no radio sockets, synthetic radio service, or physical transmitter.
 It exercises all three profiles at a custom address, both scope IDs and full native
 bin counts/positions, independent axes, out-of-range and malformed frames,
 foreign/stale deliveries, reordered MAIN/SUB state, DATA enums, split/focus,
-receiver-qualified confirmations, stereo decoder feeds and the speaker mix.
+receiver-qualified confirmations, per-model antenna options, queued antenna
+switch refusal on PTT, stereo decoder feeds and the speaker mix.
 `icom_audio_test` checks byte/frame boundaries across stereo packets and channel
 counts for loss concealment. Existing Icom tests protect the previous models.
 
@@ -154,8 +214,8 @@ IC-7760 transmit is enabled from the CI-V guide on the shared IC-7610 TX path,
 as approved by the maintainer. It is not yet confirmed on hardware. The
 IC-7851 receive and TX-selection evidence below does not qualify RF transmit
 on these models. IC-7610 displacement reports #5714, #5341, #5154, #5096 and
-#5084 still need IC-7610 hardware confirmation. #6920 also requests diversity
-and all four antenna ports, which this implementation does not add.
+#5084 still need IC-7610 hardware confirmation. The antenna work from
+#6920 is tracked in #7382. Diversity remains open.
 
 Before testing, check the radio owner/busy state and the local test lock. Do not
 connect over another operator's session. Record model, firmware, connection
@@ -183,10 +243,19 @@ Archive the bridge snapshots, received CI-V trace, audio markers, screenshots
 and the independent RF observation. Do not describe the devices as qualified or
 close #6871/#6872 from offline tests alone.
 
+### IC-7851 antenna routing on hardware
+
+The November 27, 2026 agent automation bridge run selected ANT2, ANT3, and
+ANT4 from ANT1 independently on MAIN and SUB. Each change produced a tagged
+CI-V readback and updated the matching VFO card. The other receiver kept its
+confirmed selection. Both returned to ANT1 and the original Dualwatch state
+before disconnect. PTT stayed off. The RX-ANT overlay and transmit picker are
+covered by injected frames. IC-7610 and IC-7760 antenna routing follows their
+CI-V guides and has offline coverage.
+
 ## Deferred work and core transport risks
 
-Receiver-specific DSP, true user-programmed filter widths/PBT, all antenna
-combinations, meter calibration, PSK labels, CW text, memories, DPD/inhibit UI,
+Receiver-specific DSP, RX-I/O switching, meter calibration, PSK labels, CW text, memories, DPD/inhibit UI,
 firmware-specific extensions and LAN IF demodulation are outside this initial
 bring-up. This Ethernet path supplies amplitude traces and AF, not wideband IQ.
 The radio's own TX inhibit/interlocks remain authoritative; the app does not

@@ -123,6 +123,14 @@ bool RadioModel::txProducerHasWork(const TxCoordinator::Producer& producer) cons
     });
 }
 
+bool RadioModel::txProducerInputPending(const TxCoordinator::Producer& producer) const
+{
+    const auto requests = m_txCoordinator.producerRequests(producer);
+    return std::any_of(requests.begin(), requests.end(), [this](const auto& request) {
+        return m_txCoordinator.requestIntent(request).pending();
+    });
+}
+
 void RadioModel::abortTxProducerInputs(const TxCoordinator::Producer& producer,
                                       TransmitModel::PttSource source)
 {
@@ -855,27 +863,6 @@ TxCoordinator::Completion RadioModel::trackTxQueue(const TxCoordinator::Operatio
     });
 }
 
-bool RadioModel::sendTxKeyingCommand(const QString& command, const TxCoordinator::Command& fence)
-{
-    const TxCoordinator::Operation operation = fence.operation;
-    const auto completed = [completion = fence.completion] { completion.finish(); };
-    if (fence.keying) {
-        if (!sendTxTcpCommand(command, operation, true, completed)) {
-            completed();
-            return false;
-        }
-        return true;
-    }
-    // Retain a short, normally released operation until its queued key-up is
-    // consumed, just as NetCW does. Otherwise completion cancels an earlier
-    // key-on before the transport has had a chance to consume either edge.
-    // This is local queue completion, not qualified radio-idle evidence.
-    if (!sendTxTcpCommand(command, operation, false, completed)) {
-        completed();
-        return false;
-    }
-    return true;
-}
 
 bool RadioModel::requestProducerCwx(const TxCoordinator::Request& request, const QString& text,
                                    std::function<void()> onAdmitted, int macroIndex, bool live)
@@ -926,7 +913,7 @@ bool RadioModel::requestProducerCwx(const TxCoordinator::Request& request, const
                 return false;
             }
             return self->hostCwTextRoute() ? self->dispatchHostCwText(request, value, wpm)
-                : self->dispatchCwxText(value, self->m_txCoordinator.requestOperation(request));
+                : self->dispatchCwxText(value, self->m_txCoordinator.requestOperation(request), wpm);
         },
         [self, request](const CwTextRequest& command, int epoch, int nChars, CwxModel::TransmissionPermit current) {
             if (!self) {
@@ -1157,7 +1144,7 @@ ReceiveDispatch RadioModel::dispatchCwxRequest(const CwTextRequest& request,
         return ReceiveDispatch::Unsupported;
     }
     if (request.configuration() && !isConnected()) { return ReceiveDispatch::LocalOnly; }
-    if (!m_backend || !isConnected() || m_txSessionClosing || m_expiringPendingCallbacks) {
+    if (!m_backend || !isConnected() || m_txSessionClosing) {
         return ReceiveDispatch::Unsupported;
     }
     const RadioCapabilities caps = backendCapabilities();
@@ -1177,7 +1164,11 @@ ReceiveDispatch RadioModel::dispatchCwxRequest(const CwTextRequest& request,
     }
     if (!caps.cwTextControl->supports(request.field)) { return ReceiveDispatch::Unsupported; }
     if (request.configuration()) {
-        return m_backend->requestCwTextControl(request, {{}, false}, current);
+        const auto session = m_cwxSessionValid;
+        const RadioControlFence permitted = [session, current] {
+            return session->load(std::memory_order_acquire) && (!current || current());
+        };
+        return m_backend->requestCwTextControl(request, {{}, false}, permitted);
     }
     const bool batchSpeed = request.origin != CwTextRequest::Origin::Operator;
     if (request.keys() && !operation.permitsDispatch(txMonotonicMs())) { return ReceiveDispatch::Unsupported; }
@@ -1217,7 +1208,12 @@ ReceiveDispatch RadioModel::dispatchCwxRequest(const CwTextRequest& request,
     return result;
 }
 
-bool RadioModel::dispatchCwxText(const QString& text, TxCoordinator::Operation original)
+bool RadioModel::cwxMayStillBePlaying() const
+{
+    return m_cwxMayPlayUntilMs != 0 && txMonotonicMs() < m_cwxMayPlayUntilMs;
+}
+
+bool RadioModel::dispatchCwxText(const QString& text, TxCoordinator::Operation original, int wpm)
 {
     if (backendCapabilities().cwTextControl) {
         return true;
@@ -1230,6 +1226,22 @@ bool RadioModel::dispatchCwxText(const QString& text, TxCoordinator::Operation o
     const QString rejection = m_backend->sendCwText(text, operation, trackCwxQueue(operation));
     if (!rejection.isEmpty()) {
         emit radioMessageReceived(tr("CW text not sent: %1").arg(rejection), MessageSeverity::Warning);
+    } else {
+        // Upper bound for how long the radio may key this message: 22 dot
+        // units a character (the longest, a figure of five dashes, with its
+        // letter gap), plus a second for break-in hang and the CI-V round
+        // trip. Messages queue on the radio, so the bound extends the last.
+        // A CI-V keyer sends at the radio's own KEY SPEED, which can be below
+        // the CWX speed (the knob turned since the last report), so the slower
+        // of the two keeps this an upper bound.
+        const int radioWpm = m_transmitModel.cwSpeed();
+        int speed = wpm > 0 ? wpm : radioWpm;
+        if (radioWpm > 0) {
+            speed = std::min(speed, radioWpm);
+        }
+        speed = std::max(5, speed);
+        const qint64 playMs = qint64(text.size()) * 22 * 1200 / speed + 1000;
+        m_cwxMayPlayUntilMs = std::max(m_cwxMayPlayUntilMs, txMonotonicMs()) + playMs;
     }
     return rejection.isEmpty();
 }
@@ -1525,10 +1537,11 @@ void RadioModel::queueCwKeyEdge(bool down, const QString& source, quint64 traceI
 void RadioModel::queueProducerCwKeyEdge(const TxCoordinator::Request& request, bool down,
                                        const QString& source, quint64 traceId, quint64 sourceMs,
                                        std::chrono::steady_clock::time_point scheduledAt,
-                                       bool hostTextGates, std::function<void()> onDownRefused)
+                                       bool hostTextGates, std::function<void()> onDownRefused,
+                                       std::chrono::steady_clock::time_point releaseAt)
 {
     QMetaObject::invokeMethod(this, [this, request, down, source, traceId, sourceMs, scheduledAt,
-                                     hostTextGates, onDownRefused = std::move(onDownRefused)] {
+                                     hostTextGates, onDownRefused = std::move(onDownRefused), releaseAt] {
         const auto refused = [down, &onDownRefused] {
             if (down && onDownRefused) {
                 onDownRefused();
@@ -1565,7 +1578,8 @@ void RadioModel::queueProducerCwKeyEdge(const TxCoordinator::Request& request, b
             }
         }
         const bool wasHostEdge = std::exchange(m_hostCwTextEdge, hostTextGates);
-        const bool sent = sendCwInput(down, false, false, source, traceId, sourceMs, scheduledAt, &request);
+        const bool sent = sendCwInput(down, false, false, source, traceId, sourceMs, scheduledAt, &request,
+                                      releaseAt);
         m_hostCwTextEdge = wasHostEdge;
         if (!sent) {
             refused();
